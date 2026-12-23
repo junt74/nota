@@ -22,8 +22,8 @@
 
 TEST_CASE("Media: WAV codec round-trip, streaming, analysis and warp") {
     namespace fs = std::filesystem;
-    const fs::path tmpDir = fs::temp_directory_path() / "nota_test_media_wav";
-    fs::create_directories(tmpDir);
+    nota::media::test::ScopedTempDir tmpDirGuard("wav");
+    const fs::path& tmpDir = tmpDirGuard.path();
 
     constexpr int32_t kSr = 44100;
     const auto stereo = nota::media::test::makeMusicalTestSignal(kSr, 8.0, 120.0);
@@ -83,6 +83,4 @@ TEST_CASE("Media: WAV codec round-trip, streaming, analysis and warp") {
         for (float x : warped) maxOut = std::max(maxOut, std::fabs(x));
         CHECK(maxOut > 0.01f);
     }
-
-    fs::remove_all(tmpDir);
 }

@@ -9,15 +9,66 @@
 #include <nota/math/Constants.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 namespace nota::media::test {
+
+// Unique per-invocation scratch directory with RAII cleanup that tolerates brief
+// background streaming handle release (e.g. StreamingIoScheduler::runLoop snapshot on Windows).
+class ScopedTempDir {
+  public:
+    explicit ScopedTempDir(std::string_view tag) {
+        static std::atomic<uint64_t> seq{0};
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint64_t nonce =
+            (static_cast<uint64_t>(std::random_device{}()) << 32) ^ static_cast<uint64_t>(std::random_device{}());
+        const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+        path_ = std::filesystem::temp_directory_path() /
+                ("nota_test_media_" + std::string(tag) + "_" + std::to_string(stamp) + "_" + std::to_string(nonce) +
+                    "_" + std::to_string(id));
+        std::filesystem::create_directories(path_);
+    }
+
+    ~ScopedTempDir() noexcept {
+        std::error_code ec;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            ec.clear();
+            std::filesystem::remove_all(path_, ec);
+            if (!ec) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    const std::filesystem::path& path() const noexcept { return path_; }
+
+  private:
+    std::filesystem::path path_;
+};
+
+// Waits briefly for StreamingIoScheduler::runLoop to drop its transient snapshot
+// shared_ptr after the caller resets its own handle.
+inline bool waitForSourceRelease(const std::weak_ptr<AudioSource>& weakSrc, int maxWaitMs = 500) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
+    while (!weakSrc.expired()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
 
 inline std::vector<float> makeMusicalTestSignal(double sr, double seconds, double bpm) {
     const int64_t frames = static_cast<int64_t>(sr * seconds);

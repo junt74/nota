@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,8 +18,8 @@
 
 TEST_CASE("Media: FLAC codec round-trip, import and tempo detection") {
     namespace fs = std::filesystem;
-    const fs::path tmpDir = fs::temp_directory_path() / "nota_test_media_flac";
-    fs::create_directories(tmpDir);
+    nota::media::test::ScopedTempDir tmpDirGuard("flac");
+    const fs::path& tmpDir = tmpDirGuard.path();
 
     constexpr int32_t kSr = 44100;
     const auto stereo = nota::media::test::makeMusicalTestSignal(kSr, 8.0, 120.0);
@@ -79,8 +80,8 @@ TEST_CASE("Media: FLAC codec round-trip, import and tempo detection") {
         const auto syncReads = finished->source->runtimeStats().pagesServedSync;
         CHECK(seeded->peaks(page.data(), 2048) == 2048);
         CHECK(finished->source->runtimeStats().pagesServedSync == syncReads);
+        const std::weak_ptr<nota::media::AudioSource> weakSrc = finished->source;
         seeded.reset();
+        CHECK(nota::media::test::waitForSourceRelease(weakSrc));
     }
-
-    fs::remove_all(tmpDir);
 }

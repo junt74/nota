@@ -782,6 +782,22 @@ if (args.Length >= 1 && args[0] == "--bundle")
     return failures == 0 ? 0 : 1;
 }
 
+// REL-011 minimal self-contained reference song (fast iteration): `--reference-song`.
+if (args.Length >= 1 && args[0] == "--reference-song")
+{
+    Console.WriteLine("-- project: minimal reference song (REL-011) --");
+    foreach (var (ok, label) in ReferenceSongTests.Run()) Check(ok, label);
+    Console.WriteLine(failures == 0 ? "REFERENCE SONG PASSED" : $"REFERENCE SONG FAILED ({failures})");
+    return failures == 0 ? 0 : 1;
+}
+
+if (args is ["--export-reference-song", var exportRefDir])
+{
+    var (warnings, _) = ReferenceSongTests.CreateBundle(exportRefDir);
+    Check(warnings.Count == 0, $"exported minimal reference song to {exportRefDir} ({warnings.Count} warnings)");
+    return failures == 0 ? 0 : 1;
+}
+
 // Deterministic display math and the transport-snapshot ABI, without the full DSP suite.
 if (args.Length >= 1 && args[0] == "--transport-display")
 {
@@ -17190,6 +17206,10 @@ foreach (var (ok, label) in EditToolTests.Run()) Check(ok, label);
 // --- project: content-addressed bundle (samples / plugin states named by hash) ---
 Console.WriteLine("-- project: content-addressed bundle --");
 foreach (var (ok, label) in BundleContentTests.Run()) Check(ok, label);
+
+// --- project: minimal self-contained reference song (REL-011) ---
+Console.WriteLine("-- project: minimal reference song (REL-011) --");
+foreach (var (ok, label) in ReferenceSongTests.Run()) Check(ok, label);
 
 // --- scripting: scripts and user tools (specs/127) ---
 Console.WriteLine("-- scripting: scripts and user tools --");

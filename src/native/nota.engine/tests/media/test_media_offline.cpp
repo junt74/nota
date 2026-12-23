@@ -16,8 +16,8 @@
 
 TEST_CASE("Media: Offline reads while slots are pinned") {
     namespace fs = std::filesystem;
-    const fs::path tmpDir = fs::temp_directory_path() / "nota_test_media_offline";
-    fs::create_directories(tmpDir);
+    nota::media::test::ScopedTempDir tmpDirGuard("offline");
+    const fs::path& tmpDir = tmpDirGuard.path();
 
     constexpr int32_t kSr = 44100;
     const auto stereo = nota::media::test::makeMusicalTestSignal(kSr, 8.0, 120.0);
@@ -43,6 +43,4 @@ TEST_CASE("Media: Offline reads while slots are pinned") {
     CHECK(wavBuf->channels == 2);
 
     nota::media::test::checkOfflineReadsWhileSlotsArePinned(wavPath.string(), *wavBuf);
-
-    fs::remove_all(tmpDir);
 }

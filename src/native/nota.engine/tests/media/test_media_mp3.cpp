@@ -17,8 +17,8 @@
 
 TEST_CASE("Media: MP3 codec round-trip and gapless reads") {
     namespace fs = std::filesystem;
-    const fs::path tmpDir = fs::temp_directory_path() / "nota_test_media_mp3";
-    fs::create_directories(tmpDir);
+    nota::media::test::ScopedTempDir tmpDirGuard("mp3");
+    const fs::path& tmpDir = tmpDirGuard.path();
 
     constexpr int32_t kSr = 44100;
     const auto stereo = nota::media::test::makeMusicalTestSignal(kSr, 8.0, 120.0);
@@ -58,6 +58,4 @@ TEST_CASE("Media: MP3 codec round-trip and gapless reads") {
         }
         mp3Decoder.reset();
     }
-
-    fs::remove_all(tmpDir);
 }
