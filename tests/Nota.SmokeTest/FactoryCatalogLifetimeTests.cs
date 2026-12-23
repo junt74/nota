@@ -106,10 +106,7 @@ internal static class FactoryCatalogLifetimeTests
 
             if (releaseAfterApply)
             {
-                ReleaseApplied(engine, fxTrack, tracksBefore, audioBefore, midiBefore);
-                if (engine.Tracks.Count == tracksBefore
-                    && fxTrack.Devices.AudioEffectCount == audioBefore
-                    && fxTrack.Devices.MidiEffectCount == midiBefore)
+                if (ReleaseApplied(engine, fxTrack, tracksBefore, audioBefore, midiBefore))
                     lifetimeVerified++;
                 else
                     lifetimeFailures++;
@@ -197,9 +194,9 @@ internal static class FactoryCatalogLifetimeTests
         engine.RenderOffline(silence);
 
         return engine.Tracks.Count == tracksBefore
-            && (!fxTrack.IsAvailable
-                || (fxTrack.Devices.AudioEffectCount == audioBefore
-                    && fxTrack.Devices.MidiEffectCount == midiBefore));
+            && fxTrack.IsAvailable
+            && fxTrack.Devices.AudioEffectCount == audioBefore
+            && fxTrack.Devices.MidiEffectCount == midiBefore;
     }
 
     internal static long CurrentRssBytes()
