@@ -218,6 +218,25 @@ if (args.Contains("--skills"))
     return failures == 0 ? 0 : 1;
 }
 
+// Factory catalog apply lifetime (#1194): `--factory-catalog-lifetime` releases after
+// each preset (the fixed path). Add `--retain` to keep applied tracks/devices for the
+// pre-fix peak-memory baseline. Check count is the same in both modes.
+if (args.Contains("--factory-catalog-lifetime"))
+{
+    bool release = !args.Contains("--retain");
+    Console.WriteLine($"-- factory catalog lifetime (releaseAfterApply={release}) --");
+    var r = FactoryCatalogLifetimeTests.Run(release);
+    Check(r.Passed == r.Checks && r.Fail == 0,
+        $"factory catalog lifetime checks ({r.Passed}/{r.Checks}, fail={r.Fail})");
+    Console.WriteLine(
+        $"  catalog={r.CatalogCount} okInst={r.OkInstrument} okFx={r.OkEffect} fail={r.Fail} " +
+        $"checks={r.Checks} peakRssMiB={r.PeakRssBytes / (1024.0 * 1024.0):F1} " +
+        $"endRssMiB={r.EndRssBytes / (1024.0 * 1024.0):F1} " +
+        $"hwmMiB={FactoryCatalogLifetimeTests.CurrentHwmBytes() / (1024.0 * 1024.0):F1} " +
+        $"endTracks={r.EndTrackCount} endFxAudio={r.EndFxAudioCount} endFxMidi={r.EndFxMidiCount}");
+    return failures == 0 ? 0 : 1;
+}
+
 if (args.Contains("--midi-clip-stretch"))
 {
     foreach (var (ok, label) in MidiClipStretchTests.Run()) Check(ok, label);
@@ -11377,9 +11396,16 @@ Console.WriteLine("-- Built-in instrument presets + factory catalog --");
     int okInst = 0, okFx = 0, fail = 0;
     foreach (var p in all)
     {
+        // #1194: each instrument preset creates a track and each effect/MIDI preset
+        // appends a device. Release what this preset created before the next apply so
+        // the full suite does not retain every instance until process exit.
+        int tracksBefore = engine.Tracks.Count;
+        int audioBefore = fxTrack.Devices.AudioEffectCount;
+        int midiBefore = fxTrack.Devices.MidiEffectCount;
         string w = factory.Apply(engine.Tracks, engine.History, engineSamples, p.Id, fxTrack);
         if (w.Length != 0) { fail++; continue; }
         if (p.IsInstrument) okInst++; else okFx++;
+        FactoryCatalogLifetimeTests.ReleaseApplied(engine, fxTrack, p, tracksBefore, audioBefore, midiBefore);
     }
     Check(fail == 0, $"every factory preset applies cleanly ({okInst} instrument, {okFx} effect, {fail} failed)");
 
