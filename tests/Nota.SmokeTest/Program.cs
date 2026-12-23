@@ -220,7 +220,8 @@ if (args.Contains("--skills"))
 
 // Factory catalog apply lifetime (#1194): `--factory-catalog-lifetime` releases after
 // each preset (the fixed path). Add `--retain` to keep applied tracks/devices for the
-// pre-fix peak-memory baseline. Check count is the same in both modes.
+// pre-fix peak-memory baseline. The original 10 checks stay fixed; lifetime
+// verification is tallied separately and must also pass in release mode.
 if (args.Contains("--factory-catalog-lifetime"))
 {
     bool release = !args.Contains("--retain");
@@ -228,9 +229,19 @@ if (args.Contains("--factory-catalog-lifetime"))
     var r = FactoryCatalogLifetimeTests.Run(release);
     Check(r.Passed == r.Checks && r.Fail == 0,
         $"factory catalog lifetime checks ({r.Passed}/{r.Checks}, fail={r.Fail})");
+    // Lifetime verification is separate from the fixed 10 checks so a regression
+    // still fails the process without changing the catalog check count.
+    if (release)
+    {
+        Console.WriteLine(
+            $"  [{(r.LifetimeFailures == 0 ? "PASS" : "FAIL")}] factory catalog lifetime release " +
+            $"({r.LifetimeVerified} verified, {r.LifetimeFailures} retained) [not in checks={r.Checks}]");
+        if (r.LifetimeFailures != 0) failures++;
+    }
     Console.WriteLine(
         $"  catalog={r.CatalogCount} okInst={r.OkInstrument} okFx={r.OkEffect} fail={r.Fail} " +
-        $"checks={r.Checks} peakRssMiB={r.PeakRssBytes / (1024.0 * 1024.0):F1} " +
+        $"checks={r.Checks} lifetimeVerified={r.LifetimeVerified} lifetimeFailures={r.LifetimeFailures} " +
+        $"peakRssMiB={r.PeakRssBytes / (1024.0 * 1024.0):F1} " +
         $"endRssMiB={r.EndRssBytes / (1024.0 * 1024.0):F1} " +
         $"hwmMiB={FactoryCatalogLifetimeTests.CurrentHwmBytes() / (1024.0 * 1024.0):F1} " +
         $"endTracks={r.EndTrackCount} endFxAudio={r.EndFxAudioCount} endFxMidi={r.EndFxMidiCount}");
@@ -11393,21 +11404,29 @@ Console.WriteLine("-- Built-in instrument presets + factory catalog --");
     Check(all.Any(p => p.IsInstrument && p.BuiltinKind == 5), "catalog has Aurora (wavetable) presets");
 
     var fxTrack = engine.Tracks.AddInstrument();
-    int okInst = 0, okFx = 0, fail = 0;
+    int okInst = 0, okFx = 0, fail = 0, lifetimeLeaks = 0;
     foreach (var p in all)
     {
         // #1194: each instrument preset creates a track and each effect/MIDI preset
-        // appends a device. Release what this preset created before the next apply so
+        // appends a device. Release what this apply created (success or warning) so
         // the full suite does not retain every instance until process exit.
         int tracksBefore = engine.Tracks.Count;
         int audioBefore = fxTrack.Devices.AudioEffectCount;
         int midiBefore = fxTrack.Devices.MidiEffectCount;
         string w = factory.Apply(engine.Tracks, engine.History, engineSamples, p.Id, fxTrack);
-        if (w.Length != 0) { fail++; continue; }
-        if (p.IsInstrument) okInst++; else okFx++;
-        FactoryCatalogLifetimeTests.ReleaseApplied(engine, fxTrack, p, tracksBefore, audioBefore, midiBefore);
+        if (w.Length != 0) fail++;
+        else if (p.IsInstrument) okInst++;
+        else okFx++;
+        if (!FactoryCatalogLifetimeTests.ReleaseApplied(engine, fxTrack, tracksBefore, audioBefore, midiBefore))
+            lifetimeLeaks++;
     }
     Check(fail == 0, $"every factory preset applies cleanly ({okInst} instrument, {okFx} effect, {fail} failed)");
+    // Lifetime release is tallied separately so the factory-catalog Check count stays 10.
+    int lifetimeVerified = all.Count - lifetimeLeaks;
+    Console.WriteLine(
+        $"  [{(lifetimeLeaks == 0 ? "PASS" : "FAIL")}] factory catalog releases each apply " +
+        $"({lifetimeVerified} verified, {lifetimeLeaks} retained) [not in factory-catalog checks]");
+    if (lifetimeLeaks != 0) failures++;
 
     // An effect factory preset restores its named params onto a device.
     var compTrack = engine.Tracks.AddInstrument();

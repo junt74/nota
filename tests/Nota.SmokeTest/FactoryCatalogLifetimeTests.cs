@@ -6,6 +6,7 @@
 // optionally releases what each one created, and reports peak RSS so the leak
 // can be measured without running the whole smoke suite.
 
+using System.Diagnostics;
 using Nota.Application.Samples;
 using Nota.Engine;
 using Nota.Infrastructure;
@@ -21,6 +22,8 @@ internal static class FactoryCatalogLifetimeTests
         int Fail,
         int Checks,
         int Passed,
+        int LifetimeVerified,
+        int LifetimeFailures,
         long PeakRssBytes,
         long EndRssBytes,
         int EndTrackCount,
@@ -29,8 +32,9 @@ internal static class FactoryCatalogLifetimeTests
         bool ReleasedAfterApply);
 
     /// <summary>Apply every factory preset. When <paramref name="releaseAfterApply"/> is
-    /// true, remove the track or device each preset created and clear undo history so
-    /// graphs do not accumulate. Check count is independent of the release flag.</summary>
+    /// true, remove whatever each apply created (success or failure) and clear undo history
+    /// so graphs do not accumulate. The original 10 <see cref="Result.Checks"/> stay fixed;
+    /// per-apply lifetime verification is tallied separately.</summary>
     public static Result Run(bool releaseAfterApply)
     {
         int checks = 0, passed = 0;
@@ -71,10 +75,7 @@ internal static class FactoryCatalogLifetimeTests
         {
             // Drop the extra Aurora track from the round-trip; keep `it` for symmetry with
             // the full run which also leaves pre-loop tracks in place.
-            if (engine.Tracks.TryGetSnapshot(engine.Tracks.Count - 1, out var snap)
-                && engine.Tracks.FindById(snap.Id) is { } created)
-                engine.Tracks.Remove(created);
-            engine.History.Clear();
+            ReleaseApplied(engine, it, before, it.Devices.AudioEffectCount, it.Devices.MidiEffectCount);
         }
 
         var factory = new FactoryPresetCatalog();
@@ -87,6 +88,7 @@ internal static class FactoryCatalogLifetimeTests
 
         var fxTrack = engine.Tracks.AddInstrument();
         int okInst = 0, okFx = 0, fail = 0;
+        int lifetimeVerified = 0, lifetimeFailures = 0;
         long peakRss = CurrentRssBytes();
 
         foreach (var p in all)
@@ -96,11 +98,22 @@ internal static class FactoryCatalogLifetimeTests
             int midiBefore = fxTrack.Devices.MidiEffectCount;
 
             string w = factory.Apply(engine.Tracks, engine.History, samples, p.Id, fxTrack);
-            if (w.Length != 0) { fail++; continue; }
-            if (p.IsInstrument) okInst++; else okFx++;
+            // Count success/failure separately from release: Apply can add a track/device
+            // and still return a warning (e.g. sample load failure).
+            if (w.Length != 0) fail++;
+            else if (p.IsInstrument) okInst++;
+            else okFx++;
 
             if (releaseAfterApply)
-                ReleaseApplied(engine, fxTrack, p, tracksBefore, audioBefore, midiBefore);
+            {
+                ReleaseApplied(engine, fxTrack, tracksBefore, audioBefore, midiBefore);
+                if (engine.Tracks.Count == tracksBefore
+                    && fxTrack.Devices.AudioEffectCount == audioBefore
+                    && fxTrack.Devices.MidiEffectCount == midiBefore)
+                    lifetimeVerified++;
+                else
+                    lifetimeFailures++;
+            }
 
             long rss = CurrentRssBytes();
             if (rss > peakRss) peakRss = rss;
@@ -120,14 +133,18 @@ internal static class FactoryCatalogLifetimeTests
         Check(all.Count(p => !p.IsInstrument && !p.IsMidiEffect && p.BuiltinKind == 1) >= 25,
             $"at least 25 Compressor factory presets ({all.Count(p => !p.IsInstrument && !p.IsMidiEffect && p.BuiltinKind == 1)})");
 
-        if (releaseAfterApply && lastDev >= audioBeforeGlue)
-        {
-            compTrack.Devices.RemoveAudioEffect(lastDev);
-            engine.History.Clear();
-        }
+        if (releaseAfterApply)
+            ReleaseApplied(engine, compTrack, engine.Tracks.Count, audioBeforeGlue, compTrack.Devices.MidiEffectCount);
 
         long endRss = CurrentRssBytes();
         if (endRss > peakRss) peakRss = endRss;
+
+        if (releaseAfterApply)
+        {
+            Console.WriteLine(
+                $"  [lifetime] verified={lifetimeVerified} failures={lifetimeFailures} " +
+                $"(not counted in checks={checks})");
+        }
 
         return new Result(
             CatalogCount: all.Count,
@@ -136,6 +153,8 @@ internal static class FactoryCatalogLifetimeTests
             Fail: fail,
             Checks: checks,
             Passed: passed,
+            LifetimeVerified: lifetimeVerified,
+            LifetimeFailures: lifetimeFailures,
             PeakRssBytes: peakRss,
             EndRssBytes: endRss,
             EndTrackCount: engine.Tracks.Count,
@@ -144,30 +163,31 @@ internal static class FactoryCatalogLifetimeTests
             ReleasedAfterApply: releaseAfterApply);
     }
 
-    /// <summary>Same release policy the full smoke loop uses after #1194.</summary>
-    internal static void ReleaseApplied(
-        Nota.Engine.Engine engine, Track fxTrack, FactoryPresetInfo p,
+    /// <summary>Drop whatever the last apply added relative to the pre-apply counts.
+    /// Works for success and for Apply warnings that still created objects. Returns true
+    /// when counts match the baseline after release.</summary>
+    internal static bool ReleaseApplied(
+        Nota.Engine.Engine engine, Track fxTrack,
         int tracksBefore, int audioBefore, int midiBefore)
     {
-        if (p.IsInstrument)
+        // Prefer delta-based cleanup over preset kind: a failed instrument apply can still
+        // leave a track, and a failed effect apply can still leave a device.
+        while (engine.Tracks.Count > tracksBefore)
         {
-            // Instrument presets create one new track; remove it so instances do not pile up.
-            if (engine.Tracks.Count > tracksBefore
-                && engine.Tracks.TryGetSnapshot(engine.Tracks.Count - 1, out var snap)
-                && engine.Tracks.FindById(snap.Id) is { } created)
-                engine.Tracks.Remove(created);
+            if (!engine.Tracks.TryGetSnapshot(engine.Tracks.Count - 1, out var snap)
+                || engine.Tracks.FindById(snap.Id) is not { } created
+                || !engine.Tracks.Remove(created))
+                break;
         }
-        else if (p.IsMidiEffect)
+        while (fxTrack.IsAvailable && fxTrack.Devices.AudioEffectCount > audioBefore)
         {
-            int midi = fxTrack.Devices.MidiEffectCount;
-            if (midi > midiBefore)
-                fxTrack.Devices.RemoveMidiEffect(midi - 1);
+            if (!fxTrack.Devices.RemoveAudioEffect(fxTrack.Devices.AudioEffectCount - 1))
+                break;
         }
-        else
+        while (fxTrack.IsAvailable && fxTrack.Devices.MidiEffectCount > midiBefore)
         {
-            int audio = fxTrack.Devices.AudioEffectCount;
-            if (audio > audioBefore)
-                fxTrack.Devices.RemoveAudioEffect(audio - 1);
+            if (!fxTrack.Devices.RemoveMidiEffect(fxTrack.Devices.MidiEffectCount - 1))
+                break;
         }
         // Removed tracks/devices stay alive in undo history; clear so peak RSS can drop.
         engine.History.Clear();
@@ -175,10 +195,17 @@ internal static class FactoryCatalogLifetimeTests
         Span<float> silence = stackalloc float[128 * 2];
         engine.RenderOffline(silence);
         engine.RenderOffline(silence);
+
+        return engine.Tracks.Count == tracksBefore
+            && (!fxTrack.IsAvailable
+                || (fxTrack.Devices.AudioEffectCount == audioBefore
+                    && fxTrack.Devices.MidiEffectCount == midiBefore));
     }
 
     internal static long CurrentRssBytes()
     {
+        if (OperatingSystem.IsWindows())
+            return Process.GetCurrentProcess().WorkingSet64;
         try
         {
             foreach (var line in File.ReadLines("/proc/self/status"))
@@ -189,12 +216,16 @@ internal static class FactoryCatalogLifetimeTests
                     return kb * 1024;
             }
         }
-        catch { /* non-Linux: fall through */ }
+        catch { /* fall through */ }
         return Environment.WorkingSet;
     }
 
+    /// <summary>Peak working set for the process. On Windows uses
+    /// <see cref="Process.PeakWorkingSet64"/> (VmHWM equivalent); on Linux reads VmHWM.</summary>
     internal static long CurrentHwmBytes()
     {
+        if (OperatingSystem.IsWindows())
+            return Process.GetCurrentProcess().PeakWorkingSet64;
         try
         {
             foreach (var line in File.ReadLines("/proc/self/status"))
@@ -205,7 +236,7 @@ internal static class FactoryCatalogLifetimeTests
                     return kb * 1024;
             }
         }
-        catch { /* non-Linux: fall through */ }
+        catch { /* fall through */ }
         return CurrentRssBytes();
     }
 }
