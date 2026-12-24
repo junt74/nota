@@ -8,6 +8,10 @@
 // idle sessions cost no disk churn. On a detected crash the app offers to
 // restore the snapshot. Reuses ProjectService for all serialization; no engine
 // changes. Lives in Nota.Interop so it is unit-testable without the UI.
+//
+// Project MIDI Learn mappings ride in midimap.json beside the manifest (same as a
+// normal Save). The recovery tick must write that sidecar too (#1037); otherwise
+// Recover clears live mappings and a later Save can persist the empty list.
 
 using System;
 using System.IO;
@@ -18,6 +22,8 @@ namespace Nota.Infrastructure;
 
 public sealed class RecoveryService : IRecoveryStore
 {
+    public const string MidimapSidecarName = "midimap.json";
+
     private sealed class Meta
     {
         public string? OriginalPath { get; set; }
@@ -34,6 +40,7 @@ public sealed class RecoveryService : IRecoveryStore
     private readonly string _marker;   // recovery/session.active
 
     private string? _lastManifest;     // last autosaved manifest JSON (in-memory diff)
+    private string? _lastMidimap;      // last autosaved midimap.json body (null = not written)
 
     /// <summary>Uses the default app-support recovery folder, or an override (tests).</summary>
     public RecoveryService(ProjectStore project, AudioIo audio) : this()
@@ -84,25 +91,38 @@ public sealed class RecoveryService : IRecoveryStore
         try { if (Directory.Exists(_bundle)) Directory.Delete(_bundle, true); } catch { }
         try { if (File.Exists(_meta)) File.Delete(_meta); } catch { }
         _lastManifest = null;
+        _lastMidimap = null;
     }
 
-    /// <summary>Autosaves the snapshot if the project changed since the last autosave.
-    /// Returns true if a write happened. <paramref name="originalPath"/> is the real
-    /// bundle path (null if the session was never saved).</summary>
-    public bool Autosave(ProjectDocument doc, AudioIo audio, string? originalPath)
+    /// <summary>Autosaves the snapshot if the project or its MIDI Learn map changed since
+    /// the last autosave. Returns true if a write happened. <paramref name="originalPath"/>
+    /// is the real bundle path (null if the session was never saved).
+    /// <paramref name="midimapJson"/> is the project <c>midimap.json</c> body to store with
+    /// the snapshot (pass <c>[]</c> for a deliberate empty map). When null, the sidecar is
+    /// not written — the legacy path that dropped mappings on recover (#1037).</summary>
+    public bool Autosave(ProjectDocument doc, AudioIo audio, string? originalPath, string? midimapJson = null)
     {
         string manifest = ProjectService.SerializeManifest(doc);
-        if (manifest == _lastManifest) return false; // unchanged since last snapshot
-        ProjectService.Save(doc, _bundle, audio);
+        bool manifestChanged = manifest != _lastManifest;
+        bool midimapChanged = midimapJson != _lastMidimap;
+        if (!manifestChanged && !midimapChanged) return false; // unchanged since last snapshot
+
+        if (manifestChanged || !Directory.Exists(_bundle))
+            ProjectService.Save(doc, _bundle, audio);
+
+        if (midimapJson is not null)
+            File.WriteAllText(Path.Combine(_bundle, MidimapSidecarName), midimapJson);
+
         var meta = new Meta { OriginalPath = originalPath, SavedAt = DateTime.Now.ToString("o") };
         File.WriteAllText(_meta, JsonSerializer.Serialize(meta, MetaOpts));
         _lastManifest = manifest;
+        _lastMidimap = midimapJson;
         return true;
     }
 
-    void IRecoveryStore.Autosave(TransportState transport, string? originalPath)
+    void IRecoveryStore.Autosave(TransportState transport, string? originalPath, string? midimapJson)
     {
         if (_project is null || _audio is null) throw new InvalidOperationException("Recovery is not bound to a project.");
-        Autosave(_project.CaptureRecovery(transport), _audio, originalPath);
+        Autosave(_project.CaptureRecovery(transport), _audio, originalPath, midimapJson);
     }
 }

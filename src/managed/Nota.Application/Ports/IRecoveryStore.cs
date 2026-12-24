@@ -19,6 +19,9 @@ public interface IRecoveryStore
     void EndSessionClean();
     /// <summary>Removes the snapshot after the user restores or discards it.</summary>
     void ClearRecovery();
-    /// <summary>Autosaves a snapshot if the project changed since the last one.</summary>
-    void Autosave(TransportState transport, string? originalPath);
+    /// <summary>Autosaves a snapshot if the project or its project MIDI Learn map changed
+    /// since the last one. Pass the current <c>midimap.json</c> body (including an empty
+    /// list) so recovery matches a normal save (#1037); omit it only in tests that exercise
+    /// the legacy write path.</summary>
+    void Autosave(TransportState transport, string? originalPath, string? midimapJson = null);
 }

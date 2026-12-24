@@ -1200,6 +1200,17 @@ if (args.Length >= 1 && args[0] == "--rel-004")
     Console.WriteLine(failures == 0 ? "REL-004 PASSED" : $"REL-004 FAILED ({failures})");
     return failures == 0 ? 0 : 1;
 }
+// REL-005 / #1037 alone: project MIDI Learn in recovery vs normal save + Save As / restart.
+if (args.Length >= 1 && args[0] == "--rel-005")
+{
+    foreach (var (title, run) in Rel005MidiLearnRecoveryTests.Sections())
+    {
+        Console.WriteLine($"-- {title} --");
+        foreach (var (ok, label) in run()) Check(ok, label);
+    }
+    Console.WriteLine(failures == 0 ? "REL-005 PASSED" : $"REL-005 FAILED ({failures})");
+    return failures == 0 ? 0 : 1;
+}
 // Device copy / duplicate audit + rack undo alone: `--device-copy`. Also part of the full run.
 if (args.Length >= 1 && args[0] == "--device-copy")
 {
@@ -11472,6 +11483,12 @@ Console.WriteLine("-- M7-7: crash recovery --");
     var doc = ProjectService.Capture(engine.Project(engineSamples), new TransportState(120.0, 1.0, false, false), warn);
     Check(recSvc.Autosave(doc, engine.Audio, null), "autosave writes when changed");
     Check(!recSvc.Autosave(doc, engine.Audio, null), "autosave skips when unchanged (manifest diff)");
+    // #1037: when the MIDI Learn body is supplied, it rides in the recovery bundle.
+    const string probeMap = "[]";
+    Check(recSvc.Autosave(doc, engine.Audio, null, probeMap), "autosave writes when midimap appears");
+    Check(System.IO.File.Exists(System.IO.Path.Combine(rdir, "project.nota", RecoveryService.MidimapSidecarName)),
+        "autosave with midimap writes midimap.json");
+    Check(!recSvc.Autosave(doc, engine.Audio, null, probeMap), "autosave skips when midimap unchanged too");
 
     var info = new RecoveryService(rdir).PendingRecovery();
     Check(info != null, "pending recovery snapshot found after crash");
@@ -17279,6 +17296,14 @@ foreach (var (ok, label) in ReferenceSongTests.Run()) Check(ok, label);
 // --- project: state comparison helper (REL-003) ---
 Console.WriteLine("-- project: state comparison helper (REL-003) --");
 foreach (var (ok, label) in ProjectStateComparerTests.Run()) Check(ok, label);
+
+// --- project: MIDI Learn in crash recovery vs normal save (REL-005 / #1037) ---
+Console.WriteLine("-- project: MIDI Learn recovery (REL-005) --");
+foreach (var (title, run) in Rel005MidiLearnRecoveryTests.Sections())
+{
+    Console.WriteLine($"-- {title} --");
+    foreach (var (ok, label) in run()) Check(ok, label);
+}
 
 // --- scripting: scripts and user tools (specs/127) ---
 Console.WriteLine("-- scripting: scripts and user tools --");
