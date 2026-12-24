@@ -254,6 +254,22 @@ public static class ProjectStateComparer
         right = Nullish(right);
         if (SameScalar(left, right)) return;
 
+        // Compare individual lanes even when canonicalization removed the last
+        // lane, its empty master, or the entire empty manifest.
+        if (left is null || right is null)
+        {
+            if ((left ?? right) is JsonArray && IsAutomationArray(path))
+            {
+                left ??= new JsonArray();
+                right ??= new JsonArray();
+            }
+            else if ((left ?? right) is JsonObject && path is "$" or "$.master")
+            {
+                left ??= new JsonObject();
+                right ??= new JsonObject();
+            }
+        }
+
         ProjectStateCategory Cat() => categoryOverride ?? CategoryForPath(path);
 
         if (left is null || right is null)

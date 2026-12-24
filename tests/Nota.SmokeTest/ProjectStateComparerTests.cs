@@ -148,6 +148,22 @@ internal static class ProjectStateComparerTests
         yield return (tempoCmp.Has(ProjectStateCategory.Tempo) && !tempoCmp.Has(ProjectStateCategory.Automation),
             $"tempo automation lane (target=6): Tempo only (got [{string.Join(",", tempoCmp.Categories)}])");
 
+        // Empty automation may collapse along with its otherwise empty master.
+        var tempoOnly = JsonNode.Parse("""{"master":{"automation":[{"target":6}]}}""");
+        var emptyMaster = JsonNode.Parse("""{"master":{"automation":[]}}""");
+        var added = ProjectStateComparer.Compare(emptyMaster, tempoOnly);
+        yield return (added.Categories is [ProjectStateCategory.Tempo],
+            $"first tempo lane added: {Summarize(added)}");
+        var removed = ProjectStateComparer.Compare(tempoOnly, emptyMaster);
+        yield return (removed.Categories is [ProjectStateCategory.Tempo],
+            $"last tempo lane removed: {Summarize(removed)}");
+
+        var noLanes = JsonNode.Parse("""{"master":{"volume":1}}""");
+        var mixed = JsonNode.Parse("""{"master":{"volume":1,"automation":[{"target":6},{"target":0}]}}""");
+        var bothLanes = ProjectStateComparer.Compare(noLanes, mixed);
+        yield return (bothLanes.Categories.Count == 2 && bothLanes.Has(ProjectStateCategory.Tempo)
+            && bothLanes.Has(ProjectStateCategory.Automation), $"mixed lanes added: {Summarize(bothLanes)}");
+
         // Volume automation (target=0) must still be Automation, not Tempo.
         string volDir = Path.Combine(root, "mut-vol-lane");
         if (Directory.Exists(volDir)) Directory.Delete(volDir, recursive: true);
