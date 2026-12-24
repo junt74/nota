@@ -30,6 +30,7 @@ internal static class RackMacroUndoTests
         foreach (var r in Retry()) yield return r;
         foreach (var r in OtherRacks()) yield return r;
         foreach (var r in RackEdits()) yield return r;
+        foreach (var r in RedoMappingAddition()) yield return r;
         foreach (var r in Kit()) yield return r;
     }
 
@@ -203,28 +204,26 @@ internal static class RackMacroUndoTests
         e.History.Undo();
         yield return (Near(pad.Inst, 0.77f), $"undoing a pad rename keeps a synth param set by hand ({pad.Inst:F2})");
 
-        foreach (var r in RedoAssignment()) yield return r;
         foreach (var r in GroupedEdits()) yield return r;
     }
 
-    // Redo of adding a mapping must drive the target again, even when MacroTargets still
-    // holds the same last-written value the macro would apply (review on #1378 / REL-004).
-    private static IEnumerable<(bool, string)> RedoAssignment()
+    private static IEnumerable<(bool, string)> RedoMappingAddition()
     {
         using var e = new Nota.Engine.Engine();
-        var t = e.Tracks.AddInstrument(InstrumentKind.DrumRack);
-        var rack = t.Devices.EffectRackAt(-1);
+        var rack = e.Tracks.AddInstrument(InstrumentKind.DrumRack).Devices.EffectRackAt(-1);
         int chain = rack.AddChain(Synth);
+        const int param = 3;
         rack.SetMacro(0, 0.5f);
-        int map = rack.AddMacroMapping(0, chain, -1, 3, 0f, 0.4f); // Sustain: 0.5 → 0.20
-        float applied = rack.GetChainInstrumentParameter(chain, 3);
-        e.History.Undo();
-        rack.SetChainInstrumentParameter(chain, 3, 0.77f);
-        float hand = rack.GetChainInstrumentParameter(chain, 3);
-        e.History.Redo();
-        float redone = rack.GetChainInstrumentParameter(chain, 3);
-        yield return (map >= 0 && Near(applied, 0.2f) && Near(hand, 0.77f) && Near(redone, 0.2f),
-            $"redo of a macro assignment restores the target ({applied:F2} → undo/hand {hand:F2} → redo {redone:F2})");
+        int mapping = rack.AddMacroMapping(0, chain, -1, param, 0f, 0.4f);
+        float mapped = rack.GetChainInstrumentParameter(chain, param);
+        bool removed = e.History.Undo() && rack.MappingCount == 0;
+        rack.SetChainInstrumentParameter(chain, param, 0.77f);
+        float manual = rack.GetChainInstrumentParameter(chain, param);
+        bool restoredMapping = e.History.Redo() && rack.MappingCount == 1;
+        float restored = rack.GetChainInstrumentParameter(chain, param);
+        yield return (mapping >= 0 && removed && restoredMapping &&
+            Near(mapped, 0.2f) && Near(manual, 0.77f) && Near(restored, mapped),
+            $"redoing a macro mapping restores its synth param after a manual edit ({mapped:F2} → {manual:F2} → {restored:F2})");
     }
 
     // One undo step that changes a range and then drops the mapping's chain, or the mapping

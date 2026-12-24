@@ -428,11 +428,14 @@ class NOTA_DEVICES_API RackCore : public dsp::capabilities::IRack {
 
     // Undo, redo: the rack may have come back from an older snapshot, while its children kept
     // what a newer copy's macros gave them. Where this rack's macros ask for another value, set
-    // that. A target already driven to its value is left alone, so one set by hand stays (#1378).
-    // `previouslyMapped` is the set of MacroTargets value pointers that mappings in the outgoing
-    // graph already drove: a mapping whose target was not among them is a restored assignment
-    // and is applied even when last == target (Redo of AddMacroMapping).
-    void restoreMacroTargets(const std::unordered_set<const std::atomic<float>*>& previouslyMapped);
+    // that. Replay newly restored mappings even when their last write matches. An existing
+    // mapping with the same output leaves a value set by hand alone (#1378).
+    struct MacroTargetSnapshot {
+        std::unordered_set<const dsp::MacroTargets*> children;
+        std::unordered_set<const std::atomic<float>*> mapped;
+    };
+    void collectMacroTargets(MacroTargetSnapshot& targets) const;
+    void restoreMacroTargets(const MacroTargetSnapshot& outgoingTargets);
     void forkFrom(const RackCore& o);
 
     std::vector<uint8_t> serialize() const;

@@ -330,7 +330,21 @@ bool RackCore::replaceChainInstrument(int32_t chain, std::shared_ptr<Instrument>
     return true;
 }
 
-void RackCore::restoreMacroTargets(const std::unordered_set<const std::atomic<float>*>& previouslyMapped) {
+void RackCore::collectMacroTargets(MacroTargetSnapshot& targets) const {
+    const RackState* st = live();
+    if (!st) return;
+    for (const auto& chain : st->chains) {
+        if (chain.instrument) targets.children.insert(&chain.instrument->macroTargets);
+        for (const auto& device : chain.devices)
+            if (device) targets.children.insert(&device->macroTargets);
+        for (const auto& device : chain.midiDevices)
+            if (device) targets.children.insert(&device->macroTargets);
+    }
+    for (const auto& m : st->mappings)
+        if (m.driven) targets.mapped.insert(m.driven.get());
+}
+
+void RackCore::restoreMacroTargets(const MacroTargetSnapshot& outgoingTargets) {
     const RackState* st = live();
     if (!st) return;
     for (const auto& m : st->mappings) {
@@ -338,11 +352,9 @@ void RackCore::restoreMacroTargets(const std::unordered_set<const std::atomic<fl
         if (!m.driven) continue;
         const float last = m.driven->load(std::memory_order_relaxed);
         const float target = mappedValue(m, macroGet(m.macro));
-        // A restored assignment (not mapped on the outgoing graph) must drive again even when
-        // last == target: Undo of Add left MacroTargets at 0.20, a hand edit moved the param,
-        // and Redo would otherwise skip and leave the hand value (#1378 review / REL-004).
-        const bool newlyAssigned = !previouslyMapped.contains(m.driven.get());
-        if (newlyAssigned || (!std::isnan(last) && last != target)) applyMapping(*st, m, target);
+        const bool reintroduced =
+            !outgoingTargets.mapped.contains(m.driven.get()) && outgoingTargets.children.contains(mappedChild(*st, m));
+        if (!std::isnan(last) && (last != target || reintroduced)) applyMapping(*st, m, target);
     }
 }
 

@@ -20,10 +20,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <cstdint>
 #include <cstddef>
-#include <memory>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -107,13 +106,11 @@ bool EngineRuntime::undo() {
                 undoStack_.push_back(std::move(e));
                 return false;
             }
-            // Outgoing graph (just pushed on redoStack_) still holds which targets were mapped.
-            const Graph* previous = redoStack_.back().graph.get();
             publishRaw(std::move(e.graph), true);
             restoreAutomationOverrides();
             recorder().placeTakesForTempo(); // the snapshot may predate a tempo change
             devices().recomputePdc();
-            restoreRackMacros(previous);
+            restoreRackMacros(redoStack_.back().graph.get());
             racks().reapplyCcRoutes();
             applied = true;
         }
@@ -185,21 +182,13 @@ template <class Fn> static void forEachRack(const Graph& g, Fn&& fn) {
 
 // A rack edit forks the rack but shares its chains' children, so after a step that swaps racks
 // the children still hold what the outgoing copy's macros gave them (specs/040). Each child
-// knows that value, so one walk is enough and a rack the step didn't touch changes nothing (#1378).
-// `previous` is the outgoing graph (before publish); its mapped MacroTargets mark which
-// assignments are new on the restored racks and must be driven even when last == target.
-void EngineRuntime::restoreRackMacros(const Graph* previous) {
+// knows that value. Check which targets were mapped in the outgoing graph as well, since a
+// mapping restored by history may have been inactive while its target was edited by hand.
+void EngineRuntime::restoreRackMacros(const Graph* outgoing) {
     if (!authoring_) return;
-    std::unordered_set<const std::atomic<float>*> previouslyMapped;
-    if (previous) {
-        forEachRack(*previous, [&](RackCore& rack) {
-            for (int32_t i = 0, n = rack.mappingCount(); i < n; ++i) {
-                RackCore::MacroMapping m;
-                if (rack.mappingInfo(i, m) && m.driven) previouslyMapped.insert(m.driven.get());
-            }
-        });
-    }
-    forEachRack(*authoring_, [&](RackCore& rack) { rack.restoreMacroTargets(previouslyMapped); });
+    RackCore::MacroTargetSnapshot outgoingTargets;
+    if (outgoing) forEachRack(*outgoing, [&](const RackCore& rack) { rack.collectMacroTargets(outgoingTargets); });
+    forEachRack(*authoring_, [&](RackCore& rack) { rack.restoreMacroTargets(outgoingTargets); });
 }
 
 bool EngineRuntime::redo() {
@@ -221,13 +210,11 @@ bool EngineRuntime::redo() {
                 redoStack_.push_back(std::move(e));
                 return false;
             }
-            // Outgoing graph (just pushed on undoStack_) still holds which targets were mapped.
-            const Graph* previous = undoStack_.back().graph.get();
             publishRaw(std::move(e.graph), true);
             restoreAutomationOverrides();
             recorder().placeTakesForTempo(); // the snapshot may predate a tempo change
             devices().recomputePdc();
-            restoreRackMacros(previous);
+            restoreRackMacros(undoStack_.back().graph.get());
             racks().reapplyCcRoutes();
             applied = true;
         }
