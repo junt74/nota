@@ -266,6 +266,15 @@ if (args.Contains("--midi-tool-note-mute"))
     return failures == 0 ? 0 : 1;
 }
 
+// REL-003 project-state comparison helper: pure managed JSON / blob compare (no native engine).
+if (args.Length >= 1 && args[0] == "--project-state")
+{
+    Console.WriteLine("-- project: state comparison helper (REL-003) --");
+    foreach (var (ok, label) in ProjectStateComparerTests.Run()) Check(ok, label);
+    Console.WriteLine(failures == 0 ? "PROJECT STATE PASSED" : $"PROJECT STATE FAILED ({failures})");
+    return failures == 0 ? 0 : 1;
+}
+
 Console.WriteLine($"engine v{Nota.Engine.Engine.Version}");
 if (args.Contains("--issue-1088"))
 {
@@ -17255,6 +17264,10 @@ foreach (var (ok, label) in BundleContentTests.Run()) Check(ok, label);
 // --- project: minimal self-contained reference song (REL-011) ---
 Console.WriteLine("-- project: minimal reference song (REL-011) --");
 foreach (var (ok, label) in ReferenceSongTests.Run()) Check(ok, label);
+
+// --- project: state comparison helper (REL-003) ---
+Console.WriteLine("-- project: state comparison helper (REL-003) --");
+foreach (var (ok, label) in ProjectStateComparerTests.Run()) Check(ok, label);
 
 // --- scripting: scripts and user tools (specs/127) ---
 Console.WriteLine("-- scripting: scripts and user tools --");
