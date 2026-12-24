@@ -68,11 +68,119 @@ internal static class ProjectStateComparerTests
 
             foreach (var r in CategoryCases(leftDir))
                 yield return r;
+
+            foreach (var r in ReviewRegressions(leftDir, root))
+                yield return r;
         }
         finally
         {
             try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
         }
+    }
+
+    /// <summary>Regressions for PR review: missing manifest, tempo-lane target, ordered null slots.</summary>
+    private static IEnumerable<(bool, string)> ReviewRegressions(string baselineDir, string root)
+    {
+        // P1: absent project.json must throw with the missing path — never report identical.
+        string missingLeft = Path.Combine(root, "missing-left");
+        string missingRight = Path.Combine(root, "missing-right");
+        Directory.CreateDirectory(missingLeft);
+        Directory.CreateDirectory(missingRight);
+        string expectLeft = Path.Combine(missingLeft, ProjectService.ManifestName);
+        string expectRight = Path.Combine(missingRight, ProjectService.ManifestName);
+        var both = TryCompareBundles(missingLeft, missingRight);
+        yield return (both.Threw, "missing manifest: CompareBundles throws (not identical)");
+        yield return (both.Message?.Contains(expectLeft, StringComparison.Ordinal) == true,
+            $"missing manifest: exception names path ({expectLeft})");
+
+        var oneSide = TryCompareBundles(baselineDir, missingRight);
+        yield return (oneSide.Threw, "missing manifest (one side): CompareBundles throws");
+        yield return (oneSide.Message?.Contains(expectRight, StringComparison.Ordinal) == true,
+            "missing manifest (one side): exception names the absent side");
+
+        // P2: tempo automation lane (target = 6) must classify as Tempo, not Automation.
+        // StableObjectKey sorts keys alphabetically → `{deviceIndex=-1;paramIndex=-1;target=6}`;
+        // category must come from the lane's target field, not a `{target=6` substring.
+        string tempoDir = Path.Combine(root, "mut-tempo-lane");
+        if (Directory.Exists(tempoDir)) Directory.Delete(tempoDir, recursive: true);
+        CopyDir(baselineDir, tempoDir);
+        var tempoDoc = Load(tempoDir);
+        var master = tempoDoc["master"] as JsonObject ?? new JsonObject();
+        tempoDoc["master"] = master;
+        var lanes = master["automation"] as JsonArray ?? new JsonArray();
+        master["automation"] = lanes;
+        lanes.Add(new JsonObject
+        {
+            ["target"] = 6,
+            ["deviceIndex"] = -1,
+            ["paramIndex"] = -1,
+            ["points"] = new JsonArray
+            {
+                new JsonObject { ["beat"] = 0.0, ["value"] = 120f, ["curve"] = 0f },
+                new JsonObject { ["beat"] = 4.0, ["value"] = 140f, ["curve"] = 0f },
+            },
+        });
+        Save(tempoDir, tempoDoc);
+
+        // Baseline also needs an identical lane structure with different values so only the point differs.
+        string tempoBase = Path.Combine(root, "tempo-lane-base");
+        if (Directory.Exists(tempoBase)) Directory.Delete(tempoBase, recursive: true);
+        CopyDir(baselineDir, tempoBase);
+        var baseDoc = Load(tempoBase);
+        var baseMaster = baseDoc["master"] as JsonObject ?? new JsonObject();
+        baseDoc["master"] = baseMaster;
+        var baseLanes = baseMaster["automation"] as JsonArray ?? new JsonArray();
+        baseMaster["automation"] = baseLanes;
+        baseLanes.Add(new JsonObject
+        {
+            ["target"] = 6,
+            ["deviceIndex"] = -1,
+            ["paramIndex"] = -1,
+            ["points"] = new JsonArray
+            {
+                new JsonObject { ["beat"] = 0.0, ["value"] = 120f, ["curve"] = 0f },
+                new JsonObject { ["beat"] = 4.0, ["value"] = 130f, ["curve"] = 0f },
+            },
+        });
+        Save(tempoBase, baseDoc);
+
+        var tempoCmp = ProjectStateComparer.CompareBundles(tempoBase, tempoDir);
+        yield return (tempoCmp.Has(ProjectStateCategory.Tempo) && !tempoCmp.Has(ProjectStateCategory.Automation),
+            $"tempo automation lane (target=6): Tempo only (got [{string.Join(",", tempoCmp.Categories)}])");
+
+        // Volume automation (target=0) must still be Automation, not Tempo.
+        string volDir = Path.Combine(root, "mut-vol-lane");
+        if (Directory.Exists(volDir)) Directory.Delete(volDir, recursive: true);
+        CopyDir(baselineDir, volDir);
+        var volDoc = Load(volDir);
+        volDoc["tracks"]![1]!["automation"]![0]!["points"]![0]!["value"] = 0.11f;
+        Save(volDir, volDoc);
+        var volCmp = ProjectStateComparer.CompareBundles(baselineDir, volDir);
+        yield return (volCmp.Has(ProjectStateCategory.Automation) && !volCmp.Has(ProjectStateCategory.Tempo),
+            $"volume automation (target=0): Automation only (got [{string.Join(",", volCmp.Categories)}])");
+
+        // P2: ordered/positional arrays keep null slots — [null, note] ≠ [note, null].
+        var leftNotes = JsonNode.Parse("""
+            {"tracks":[{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,"notes":[null,{"pitch":60,"start":0,"length":1,"velocity":0.8}]}]}]}
+            """)!;
+        var rightNotes = JsonNode.Parse("""
+            {"tracks":[{"type":1,"midiClips":[{"startBeat":0,"lengthBeats":4,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.8},null]}]}]}
+            """)!;
+        var holeCmp = ProjectStateComparer.Compare(leftNotes, rightNotes);
+        yield return (!holeCmp.IsIdentical && holeCmp.Has(ProjectStateCategory.Notes),
+            $"ordered null slots: [null,note] ≠ [note,null] (diffs={holeCmp.Diffs.Count}, cats=[{string.Join(",", holeCmp.Categories)}])");
+
+        // Same content at the same indices remains identical (null padding preserved equally).
+        var sameHoles = ProjectStateComparer.Compare(leftNotes, leftNotes.DeepClone());
+        yield return (sameHoles.IsIdentical,
+            "ordered null slots: identical layouts still compare equal");
+
+        // Empty property ↔ missing property still equivalent (object-level, not array slots).
+        var withEmpty = JsonNode.Parse("""{"tracks":[],"transport":{"bpm":120}}""")!;
+        var withoutTracks = JsonNode.Parse("""{"transport":{"bpm":120}}""")!;
+        var emptyProp = ProjectStateComparer.Compare(withEmpty, withoutTracks);
+        yield return (emptyProp.IsIdentical,
+            "empty vs missing tracks property: still equivalent (0 diffs)");
     }
 
     private static IEnumerable<(bool, string)> IdenticalCases(string leftDir, string rightDir)
@@ -241,6 +349,19 @@ internal static class ProjectStateComparerTests
             doc["transport"]!["loopEnd"] = 8.0;
             Save(dir, doc);
         }, "loopEnd 4→8");
+    }
+
+    private static (bool Threw, string? Message) TryCompareBundles(string left, string right)
+    {
+        try
+        {
+            _ = ProjectStateComparer.CompareBundles(left, right);
+            return (false, null);
+        }
+        catch (FileNotFoundException ex)
+        {
+            return (true, ex.Message);
+        }
     }
 
     private static JsonNode Load(string dir)

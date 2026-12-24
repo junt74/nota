@@ -48,10 +48,37 @@ public sealed class ProjectStateComparison
 /// Compares two Nota project states (manifest + optional midimap sidecar + optional
 /// binary content hashes) and reports differences by <see cref="ProjectStateCategory"/>.
 /// </summary>
+/// <remarks>
+/// <para><b>Array comparison policy</b></para>
+/// <list type="bullet">
+/// <item>
+/// <b>Ordered / positional</b> (index matters): <c>tracks</c>, <c>midiClips</c>,
+/// <c>audioClips</c>, <c>notes</c>, <c>points</c>, <c>params</c>, <c>sends</c>,
+/// <c>sessionSlots</c>, <c>takes</c>, <c>scenes</c>, and any other array not listed
+/// as unordered. Null / false / empty-object slots keep their index so
+/// <c>[null, note]</c> ≠ <c>[note, null]</c>.
+/// </item>
+/// <item>
+/// <b>Unordered / set-like</b> (matched by stable identity, not index):
+/// <c>automation</c>, <c>masterVolumeAutomation</c>, <c>midiInputs</c>,
+/// <c>midiFromTracks</c>, <c>modulators</c>, <c>cvLinks</c>, <c>controllers</c>,
+/// <c>nestedSidechains</c>, <c>nestedCcRoutes</c>, <c>sections</c>,
+/// <c>midiOutputRoles</c>, <c>voiceSamples</c>, <c>wavetables</c>, and the
+/// <c>midimap.json</c> mapping list. Reordering alone is not a difference.
+/// </item>
+/// <item>
+/// <b>Object properties</b>: missing ↔ empty array / <c>false</c> / empty object
+/// still count as equal (forward-compat defaults), independent of array policy.
+/// </item>
+/// </list>
+/// </remarks>
 public static class ProjectStateComparer
 {
     /// <summary>Float equality used for beats, BPM, gains and parameter values.</summary>
     public const double FloatEpsilon = 1e-5;
+
+    /// <summary><see cref="Nota.Engine.AutomationTarget.Tempo"/> — read from lane JSON, not path text.</summary>
+    private const int AutomationTargetTempo = 6;
 
     // Top-level / track members stripped before comparison (identity, UI chrome, runtime noise).
     private static readonly HashSet<string> IgnoredKeys = new(StringComparer.Ordinal)
@@ -127,13 +154,7 @@ public static class ProjectStateComparer
         if (leftDir is null) throw new ArgumentNullException(nameof(leftDir));
         if (rightDir is null) throw new ArgumentNullException(nameof(rightDir));
 
-        JsonNode? LoadManifest(string dir)
-        {
-            string path = Path.Combine(dir, ProjectService.ManifestName);
-            if (!File.Exists(path)) return null;
-            return JsonNode.Parse(File.ReadAllText(path));
-        }
-
+        // midimap.json is optional (absent = empty mapping list); project.json is required.
         JsonNode? LoadMidiMap(string dir)
         {
             string path = Path.Combine(dir, "midimap.json");
@@ -142,12 +163,24 @@ public static class ProjectStateComparer
         }
 
         return Compare(
-            LoadManifest(leftDir),
-            LoadManifest(rightDir),
+            LoadRequiredManifest(leftDir),
+            LoadRequiredManifest(rightDir),
             LoadMidiMap(leftDir),
             LoadMidiMap(rightDir),
             HashBlobs(leftDir),
             HashBlobs(rightDir));
+    }
+
+    /// <summary>Load <c>project.json</c> or throw naming the missing path (never treat absence as empty).</summary>
+    public static JsonNode LoadRequiredManifest(string bundleDir)
+    {
+        if (bundleDir is null) throw new ArgumentNullException(nameof(bundleDir));
+        string path = Path.Combine(bundleDir, ProjectService.ManifestName);
+        if (!File.Exists(path))
+            throw new FileNotFoundException(
+                $"Project manifest is required for comparison but was not found: {path}", path);
+        return JsonNode.Parse(File.ReadAllText(path))
+               ?? throw new InvalidDataException($"Empty or invalid project.json: {path}");
     }
 
     /// <summary>SHA-256 hex of every file under <c>samples/</c> and <c>plugin-states/</c>, keyed by bundle-relative path.</summary>
@@ -214,15 +247,18 @@ public static class ProjectStateComparer
         string path,
         List<ProjectStateDiff> diffs,
         IReadOnlyDictionary<string, string>? leftBlobs,
-        IReadOnlyDictionary<string, string>? rightBlobs)
+        IReadOnlyDictionary<string, string>? rightBlobs,
+        ProjectStateCategory? categoryOverride = null)
     {
         left = Nullish(left);
         right = Nullish(right);
         if (SameScalar(left, right)) return;
 
+        ProjectStateCategory Cat() => categoryOverride ?? CategoryForPath(path);
+
         if (left is null || right is null)
         {
-            AddDiff(diffs, CategoryForPath(path), path,
+            AddDiff(diffs, Cat(), path,
                 left is null ? "value appeared" : "value disappeared");
             return;
         }
@@ -240,7 +276,7 @@ public static class ProjectStateComparer
                 if (IsBlobPathKey(key)
                     && TryCompareBlobRef(lo[key], ro[key], child, CategoryForBlobKey(path, key), diffs, leftBlobs, rightBlobs))
                     continue;
-                CompareNode(lo[key], ro[key], child, diffs, leftBlobs, rightBlobs);
+                CompareNode(lo[key], ro[key], child, diffs, leftBlobs, rightBlobs, categoryOverride);
             }
             return;
         }
@@ -260,14 +296,13 @@ public static class ProjectStateComparer
                     i < la.Count ? la[i] : null,
                     i < ra.Count ? ra[i] : null,
                     $"{path}[{i}]",
-                    diffs, leftBlobs, rightBlobs);
+                    diffs, leftBlobs, rightBlobs, categoryOverride);
             }
             return;
         }
 
         // Scalar mismatch (or type mismatch).
-        AddDiff(diffs, CategoryForPath(path), path,
-            $"'{Fmt(left)}' → '{Fmt(right)}'");
+        AddDiff(diffs, Cat(), path, $"'{Fmt(left)}' → '{Fmt(right)}'");
     }
 
     private static bool TryCompareBlobRef(
@@ -342,17 +377,30 @@ public static class ProjectStateComparer
     private static bool IsBlobPathKey(string key) =>
         key is "sample" or "state" or "frozenState";
 
-    // Automation lanes / MIDI inputs / modulators are order-independent by identity.
+    // Set-like arrays: matched by stable identity fields, not by index (see class remarks).
     private static bool IsUnorderedObjectArray(string path)
     {
-        string leaf = path.Split('.').LastOrDefault() ?? "";
-        // Strip [i] from leaf when nested.
-        int bracket = leaf.IndexOf('[');
-        if (bracket >= 0) leaf = leaf[..bracket];
+        string leaf = ArrayLeaf(path);
         return leaf is "automation" or "midiInputs" or "midiFromTracks"
             or "modulators" or "cvLinks" or "controllers" or "nestedSidechains"
             or "nestedCcRoutes" or "masterVolumeAutomation" or "sections"
             or "midiOutputRoles" or "voiceSamples" or "wavetables";
+    }
+
+    private static bool IsAutomationArray(string path)
+    {
+        string leaf = ArrayLeaf(path);
+        return leaf is "automation" or "masterVolumeAutomation";
+    }
+
+    private static string ArrayLeaf(string path)
+    {
+        string leaf = path.Split('.').LastOrDefault() ?? "";
+        int bracket = leaf.IndexOf('[');
+        if (bracket >= 0) leaf = leaf[..bracket];
+        int brace = leaf.IndexOf('{');
+        if (brace >= 0) leaf = leaf[..brace];
+        return leaf;
     }
 
     private static void CompareUnorderedObjects(
@@ -363,14 +411,35 @@ public static class ProjectStateComparer
         IReadOnlyDictionary<string, string>? leftBlobs,
         IReadOnlyDictionary<string, string>? rightBlobs)
     {
+        bool automation = IsAutomationArray(path);
         var leftMap = IndexByStableKey(left);
         var rightMap = IndexByStableKey(right);
         foreach (var key in leftMap.Keys.Union(rightMap.Keys).OrderBy(k => k, StringComparer.Ordinal))
         {
             leftMap.TryGetValue(key, out var l);
             rightMap.TryGetValue(key, out var r);
-            CompareNode(l, r, $"{path}{{{key}}}", diffs, leftBlobs, rightBlobs);
+            // Tempo vs other automation: read the lane's target field (AutomationTarget.Tempo = 6),
+            // never substring-search the alphabetically sorted stable key.
+            ProjectStateCategory? laneCat = null;
+            if (automation)
+                laneCat = AutomationLaneCategory(l as JsonObject ?? r as JsonObject);
+            CompareNode(l, r, $"{path}{{{key}}}", diffs, leftBlobs, rightBlobs, laneCat);
         }
+    }
+
+    /// <summary>Category for one automation lane from its <c>target</c> value; null if unknown.</summary>
+    private static ProjectStateCategory? AutomationLaneCategory(JsonObject? lane)
+    {
+        if (lane is null) return ProjectStateCategory.Automation;
+        if (lane.TryGetPropertyValue("target", out var t) && t is JsonValue v)
+        {
+            if (v.TryGetValue(out int ti) && ti == AutomationTargetTempo)
+                return ProjectStateCategory.Tempo;
+            if (v.TryGetValue(out double td) && (int)td == AutomationTargetTempo)
+                return ProjectStateCategory.Tempo;
+        }
+        // masterVolumeAutomation points have no target — they are volume automation.
+        return ProjectStateCategory.Automation;
     }
 
     private static Dictionary<string, JsonNode?> IndexByStableKey(JsonArray arr)
@@ -425,21 +494,10 @@ public static class ProjectStateComparer
         // Midi map handled separately.
         if (path.Contains(".midimap", StringComparison.Ordinal)) return ProjectStateCategory.MidiAssignments;
 
-        // Tempo before generic automation (master tempo lane / transport BPM).
+        // Transport tempo / meter (lane-level Tempo uses categoryOverride from AutomationLaneCategory).
         if (ContainsSegment(path, "bpm")
             || path.Contains("timeSig", StringComparison.Ordinal)
-            || path.Contains("meterMarkers", StringComparison.Ordinal)
-            || (path.Contains(".automation", StringComparison.Ordinal)
-                && path.Contains("target", StringComparison.Ordinal) == false
-                && LooksLikeTempoLane(path)))
-            return ProjectStateCategory.Tempo;
-
-        // Explicit tempo automation target = 6 (AutomationTarget.Tempo).
-        if (path.Contains(".automation", StringComparison.Ordinal) && path.Contains("\"target\":6", StringComparison.Ordinal))
-            return ProjectStateCategory.Tempo;
-        // Path form after Canonicalize keeps numeric target on the lane object; detect via {target=6
-        if (path.Contains("{target=6", StringComparison.Ordinal)
-            || path.Contains(".automation{target=6", StringComparison.Ordinal))
+            || path.Contains("meterMarkers", StringComparison.Ordinal))
             return ProjectStateCategory.Tempo;
 
         if (ContainsSegment(path, "loopOn")
@@ -520,10 +578,6 @@ public static class ProjectStateComparer
         return ProjectStateCategory.Timbre;
     }
 
-    private static bool LooksLikeTempoLane(string path)
-        => path.Contains("{target=6", StringComparison.Ordinal)
-           || path.Contains("target=6;", StringComparison.Ordinal);
-
     private static bool ContainsSegment(string path, string segment)
     {
         // Match .segment / .segment[ / .segment{ / end
@@ -562,12 +616,12 @@ public static class ProjectStateComparer
         }
         if (node is JsonArray arr)
         {
+            // Positional arrays keep every slot (including null after Canonicalize of
+            // false / empty object / null) so index shifts are not erased. Empty arrays
+            // still collapse to null so a missing property and [] stay equivalent.
             var clean = new JsonArray();
             foreach (var item in arr)
-            {
-                var child = Canonicalize(item);
-                if (child is not null) clean.Add(child);
-            }
+                clean.Add(Canonicalize(item)); // may append null
             return clean.Count == 0 ? null : clean;
         }
         if (node is JsonValue v)
