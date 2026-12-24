@@ -28,6 +28,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -428,7 +429,10 @@ class NOTA_DEVICES_API RackCore : public dsp::capabilities::IRack {
     // Undo, redo: the rack may have come back from an older snapshot, while its children kept
     // what a newer copy's macros gave them. Where this rack's macros ask for another value, set
     // that. A target already driven to its value is left alone, so one set by hand stays (#1378).
-    void restoreMacroTargets();
+    // `previouslyMapped` is the set of MacroTargets value pointers that mappings in the outgoing
+    // graph already drove: a mapping whose target was not among them is a restored assignment
+    // and is applied even when last == target (Redo of AddMacroMapping).
+    void restoreMacroTargets(const std::unordered_set<const std::atomic<float>*>& previouslyMapped);
     void forkFrom(const RackCore& o);
 
     std::vector<uint8_t> serialize() const;

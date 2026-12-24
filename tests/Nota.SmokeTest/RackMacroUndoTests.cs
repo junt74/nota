@@ -203,7 +203,28 @@ internal static class RackMacroUndoTests
         e.History.Undo();
         yield return (Near(pad.Inst, 0.77f), $"undoing a pad rename keeps a synth param set by hand ({pad.Inst:F2})");
 
+        foreach (var r in RedoAssignment()) yield return r;
         foreach (var r in GroupedEdits()) yield return r;
+    }
+
+    // Redo of adding a mapping must drive the target again, even when MacroTargets still
+    // holds the same last-written value the macro would apply (review on #1378 / REL-004).
+    private static IEnumerable<(bool, string)> RedoAssignment()
+    {
+        using var e = new Nota.Engine.Engine();
+        var t = e.Tracks.AddInstrument(InstrumentKind.DrumRack);
+        var rack = t.Devices.EffectRackAt(-1);
+        int chain = rack.AddChain(Synth);
+        rack.SetMacro(0, 0.5f);
+        int map = rack.AddMacroMapping(0, chain, -1, 3, 0f, 0.4f); // Sustain: 0.5 → 0.20
+        float applied = rack.GetChainInstrumentParameter(chain, 3);
+        e.History.Undo();
+        rack.SetChainInstrumentParameter(chain, 3, 0.77f);
+        float hand = rack.GetChainInstrumentParameter(chain, 3);
+        e.History.Redo();
+        float redone = rack.GetChainInstrumentParameter(chain, 3);
+        yield return (map >= 0 && Near(applied, 0.2f) && Near(hand, 0.77f) && Near(redone, 0.2f),
+            $"redo of a macro assignment restores the target ({applied:F2} → undo/hand {hand:F2} → redo {redone:F2})");
     }
 
     // One undo step that changes a range and then drops the mapping's chain, or the mapping
