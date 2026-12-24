@@ -10,6 +10,7 @@
 #include <memory>
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 #include <atomic>
 #include <algorithm>
 #include <nota/dsp/DeviceRegistry.h>
@@ -329,10 +330,32 @@ bool RackCore::replaceChainInstrument(int32_t chain, std::shared_ptr<Instrument>
     return true;
 }
 
-void RackCore::reapplyMacros() {
-    for (int32_t i = 0; i < kNumMacros; ++i) applyMacro(i, macros_[i].load(std::memory_order_relaxed));
-    for (int32_t c = 0; c < chainCount(); ++c)
-        if (auto* inner = dynamic_cast<RackCore*>(chainInstrument(c))) inner->reapplyMacros();
+void RackCore::collectMacroTargets(MacroTargetSnapshot& targets) const {
+    const RackState* st = live();
+    if (!st) return;
+    for (const auto& chain : st->chains) {
+        if (chain.instrument) targets.children.insert(&chain.instrument->macroTargets);
+        for (const auto& device : chain.devices)
+            if (device) targets.children.insert(&device->macroTargets);
+        for (const auto& device : chain.midiDevices)
+            if (device) targets.children.insert(&device->macroTargets);
+    }
+    for (const auto& m : st->mappings)
+        if (m.driven) targets.mapped.insert(m.driven.get());
+}
+
+void RackCore::restoreMacroTargets(const MacroTargetSnapshot& outgoingTargets) {
+    const RackState* st = live();
+    if (!st) return;
+    for (const auto& m : st->mappings) {
+        // Pad and rack controls are each fork's own (forkFrom), so they came back with the rack.
+        if (!m.driven) continue;
+        const float last = m.driven->load(std::memory_order_relaxed);
+        const float target = mappedValue(m, macroGet(m.macro));
+        const bool reintroduced =
+            !outgoingTargets.mapped.contains(m.driven.get()) && outgoingTargets.children.contains(mappedChild(*st, m));
+        if (!std::isnan(last) && (last != target || reintroduced)) applyMapping(*st, m, target);
+    }
 }
 
 uint64_t RackCore::chainUid(int32_t chain) const {

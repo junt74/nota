@@ -1189,6 +1189,17 @@ if (args.Length >= 1 && args[0] == "--racks")
     Console.WriteLine(failures == 0 ? "RACKS PASSED" : $"RACKS FAILED ({failures})");
     return failures == 0 ? 0 : 1;
 }
+// REL-004 / #1378 alone: drum volume+ADSR through MIDI Undo/Redo + ProjectStateComparer.
+if (args.Length >= 1 && args[0] == "--rel-004")
+{
+    foreach (var (title, run) in Rel004MidiUndoTimbreTests.Sections())
+    {
+        Console.WriteLine($"-- {title} --");
+        foreach (var (ok, label) in run()) Check(ok, label);
+    }
+    Console.WriteLine(failures == 0 ? "REL-004 PASSED" : $"REL-004 FAILED ({failures})");
+    return failures == 0 ? 0 : 1;
+}
 // Device copy / duplicate audit + rack undo alone: `--device-copy`. Also part of the full run.
 if (args.Length >= 1 && args[0] == "--device-copy")
 {
@@ -17616,4 +17627,4 @@ Console.WriteLine(failures == 0 ? "SMOKE TEST PASSED" : $"SMOKE TEST FAILED ({fa
 return failures == 0 ? 0 : 1;
 
 static IEnumerable<(string title, Func<IEnumerable<(bool ok, string label)>> run)> RackSections() =>
-    RackRedesignTests.Sections().Concat(MidiRackTests.Sections()).Concat(RackChainMidiTests.Sections()).Concat(RackNestingTests.Sections()).Concat(RackClipboardTests.Sections());
+    RackRedesignTests.Sections().Concat(MidiRackTests.Sections()).Concat(RackChainMidiTests.Sections()).Concat(RackNestingTests.Sections()).Concat(RackClipboardTests.Sections()).Concat(RackMacroUndoTests.Sections()).Concat(Rel004MidiUndoTimbreTests.Sections());
