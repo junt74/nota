@@ -31,6 +31,7 @@ internal static class RackMacroUndoTests
         foreach (var r in OtherRacks()) yield return r;
         foreach (var r in RackEdits()) yield return r;
         foreach (var r in RedoMappingAddition()) yield return r;
+        foreach (var r in UndoMappingRemoval()) yield return r;
         foreach (var r in Kit()) yield return r;
     }
 
@@ -224,6 +225,21 @@ internal static class RackMacroUndoTests
         yield return (mapping >= 0 && removed && restoredMapping &&
             Near(mapped, 0.2f) && Near(manual, 0.77f) && Near(restored, mapped),
             $"redoing a macro mapping restores its synth param after a manual edit ({mapped:F2} → {manual:F2} → {restored:F2})");
+    }
+
+    private static IEnumerable<(bool, string)> UndoMappingRemoval()
+    {
+        using var e = new Nota.Engine.Engine();
+        var pad = Pad.Make(e.Tracks.AddInstrument(InstrumentKind.DrumRack).Devices.EffectRackAt(-1));
+        int mappingCount = pad.Rack.MappingCount;
+        float mapped = pad.Inst;
+        pad.Inst = 0.77f;
+        float manual = pad.Inst;
+        pad.Rack.RemoveMapping(pad.InstMapping);
+        bool removed = pad.Rack.MappingCount == mappingCount - 1 && Near(pad.Inst, manual);
+        bool restoredMapping = e.History.Undo() && pad.Rack.MappingCount == mappingCount;
+        yield return (removed && restoredMapping && Near(mapped, 0.2f) && Near(manual, 0.77f) && Near(pad.Inst, manual),
+            $"undoing a macro mapping removal keeps the manual synth value ({mapped:F2} → {manual:F2} → {pad.Inst:F2})");
     }
 
     // One undo step that changes a range and then drops the mapping's chain, or the mapping

@@ -110,7 +110,8 @@ bool EngineRuntime::undo() {
             restoreAutomationOverrides();
             recorder().placeTakesForTempo(); // the snapshot may predate a tempo change
             devices().recomputePdc();
-            restoreRackMacros(redoStack_.back().graph.get());
+            // Undoing a mapping removal should keep a hand-set value if the macro output didn't change.
+            restoreRackMacros(nullptr);
             racks().reapplyCcRoutes();
             applied = true;
         }
@@ -182,8 +183,8 @@ template <class Fn> static void forEachRack(const Graph& g, Fn&& fn) {
 
 // A rack edit forks the rack but shares its chains' children, so after a step that swaps racks
 // the children still hold what the outgoing copy's macros gave them (specs/040). Each child
-// knows that value. Check which targets were mapped in the outgoing graph as well, since a
-// mapping restored by history may have been inactive while its target was edited by hand.
+// knows that value. On redo, also check which targets were mapped in the outgoing graph
+// so a reintroduced assignment can drive a target that was edited while it was unmapped.
 void EngineRuntime::restoreRackMacros(const Graph* outgoing) {
     if (!authoring_) return;
     RackCore::MacroTargetSnapshot outgoingTargets;
