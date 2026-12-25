@@ -145,16 +145,25 @@ public sealed class ControllerOverrides(string globalPath)
         Changed?.Invoke();
     }
 
-    /// <summary>The project is saved: everything in effect, tracks as positions. No file when empty.</summary>
+    /// <summary>The project is saved: everything in effect, tracks as positions.
+    /// No file when this project never captured its own overrides (open inherits today's
+    /// globals). Once captured — including an empty copy after Back to default on the last
+    /// override — the file is always written so history restore keeps that state (#1101).</summary>
     public void SaveProject(string bundleDir, Func<int, int> trackIndexOf)
     {
-        var unbinds = Unbinds.ToList();
-        var pins = Pins.ToList();
         string path = Path.Combine(bundleDir, ProjectFileName);
         try
         {
-            if (unbinds.Count == 0 && pins.Count == 0) { if (File.Exists(path)) File.Delete(path); }
-            else File.WriteAllText(path, Write(unbinds, pins, trackIndexOf, globalCopy: true));
+            if (!_projectHasGlobalCopy)
+            {
+                // Never edited track-free overrides here: omit the file so a later open
+                // inherits the current global entries. Track-scoped edits always call
+                // EnsureProjectCopy first, so they cannot reach this branch.
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+
+            File.WriteAllText(path, Write(Unbinds.ToList(), Pins.ToList(), trackIndexOf, globalCopy: true));
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

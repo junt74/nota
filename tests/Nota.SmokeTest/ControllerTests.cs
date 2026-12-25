@@ -664,6 +664,17 @@ internal static class ControllerTests
             var g2 = new ControllerOverrides(global); g2.LoadGlobal(); g2.LoadProject(null, IdAt);
             yield return (!g2.IsUnbound(play), "overrides: Back to default reaches the global file too");
 
+            // #1101: clearing the last track-free override must keep an empty project copy so a
+            // later global change cannot resurrect the assignment when this version is restored.
+            fresh.Reset(new StoredTarget(Volume, 201));   // drops the only remaining pin
+            fresh.SaveProject(project, IndexOf);
+            string ovPath = Path.Combine(project, ControllerOverrides.ProjectFileName);
+            yield return (File.Exists(ovPath),
+                "overrides: empty project copy kept after clearing the last override (#1101)");
+            var emptyCopy = ControllerOverrides.Parse(File.ReadAllText(ovPath), IdAt);
+            yield return (emptyCopy is { HasGlobalCopy: true, Unbinds.Count: 0, Pins.Count: 0 },
+                "overrides: kept file is global:true with empty unbind/pin lists");
+
             yield return (ControllerOverrides.ControlKey(new ControlDecl(new ControlRole(ControlRoleKind.Fader), ControlMessage.Cc, 0, 105, EncoderMode.Absolute, false, null)) == "cc:1:105",
                 "overrides: a control's key is its message, channel (1-based) and number");
         }

@@ -1211,6 +1211,17 @@ if (args.Length >= 1 && args[0] == "--rel-005")
     Console.WriteLine(failures == 0 ? "REL-005 PASSED" : $"REL-005 FAILED ({failures})");
     return failures == 0 ? 0 : 1;
 }
+// REL-006 / #1101 alone: explicit controller unbind vs unset through history restore.
+if (args.Length >= 1 && args[0] == "--rel-006")
+{
+    foreach (var (title, run) in Rel006ControllerOverrideHistoryTests.Sections())
+    {
+        Console.WriteLine($"-- {title} --");
+        foreach (var (ok, label) in run()) Check(ok, label);
+    }
+    Console.WriteLine(failures == 0 ? "REL-006 PASSED" : $"REL-006 FAILED ({failures})");
+    return failures == 0 ? 0 : 1;
+}
 // Device copy / duplicate audit + rack undo alone: `--device-copy`. Also part of the full run.
 if (args.Length >= 1 && args[0] == "--device-copy")
 {
@@ -17302,6 +17313,14 @@ foreach (var (ok, label) in ProjectStateComparerTests.Run()) Check(ok, label);
 // --- project: MIDI Learn in crash recovery vs normal save (REL-005 / #1037) ---
 Console.WriteLine("-- project: MIDI Learn recovery (REL-005) --");
 foreach (var (title, run) in Rel005MidiLearnRecoveryTests.Sections())
+{
+    Console.WriteLine($"-- {title} --");
+    foreach (var (ok, label) in run()) Check(ok, label);
+}
+
+// --- project: controller override explicit unbind vs unset (REL-006 / #1101) ---
+Console.WriteLine("-- project: controller override history (REL-006) --");
+foreach (var (title, run) in Rel006ControllerOverrideHistoryTests.Sections())
 {
     Console.WriteLine($"-- {title} --");
     foreach (var (ok, label) in run()) Check(ok, label);
