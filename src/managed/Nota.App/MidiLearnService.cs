@@ -442,7 +442,10 @@ public sealed class MidiLearnService
         public string? Key { get; set; }
     }
 
-    public void SaveMappings(string bundleDir)
+    /// <summary>The project <c>midimap.json</c> body for the current mapping table
+    /// (including <c>[]</c> when empty). Used by normal Save and by crash-recovery autosave
+    /// so both bundles carry the same assignments (#1037).</summary>
+    public string SerializeMappings()
     {
         var list = new List<Dto>(_mappings.Count);
         foreach (var m in _mappings)
@@ -467,9 +470,11 @@ public sealed class MidiLearnService
                 Key = t.Key,
             });
         }
-        var json = System.Text.Json.JsonSerializer.Serialize(list, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
-        System.IO.File.WriteAllText(System.IO.Path.Combine(bundleDir, SidecarName), json);
+        return System.Text.Json.JsonSerializer.Serialize(list, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
     }
+
+    public void SaveMappings(string bundleDir)
+        => System.IO.File.WriteAllText(System.IO.Path.Combine(bundleDir, SidecarName), SerializeMappings());
 
     public void LoadMappings(string bundleDir)
     {

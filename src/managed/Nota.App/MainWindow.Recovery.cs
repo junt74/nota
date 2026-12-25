@@ -38,7 +38,12 @@ public partial class MainWindow
         if (_vm is null) return;
         NoteDirtySince();
         if (_recoveryOpenFailed) return;
-        try { _recovery.Autosave(TransportSnapshot(), _projectPath); }
+        try
+        {
+            // Project MIDI Learn rides in midimap.json on a normal Save; the recovery
+            // snapshot must carry the same sidecar or Recover clears the map (#1037).
+            _recovery.Autosave(TransportSnapshot(), _projectPath, _learn?.SerializeMappings());
+        }
         catch { /* autosave is best-effort — never disrupt the session */ }
     }
 

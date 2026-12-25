@@ -141,6 +141,12 @@ Entry categories: `Added`, `Changed`, `Fixed`, `Removed`.
 
 ### Fixed
 
+- **Crash recovery keeps project MIDI Learn mappings** (#1037). The recovery autosave now
+  writes `midimap.json` with the project (including an empty list after a deliberate clear),
+  so Recover, Save As and a later reopen restore the same assignments as a normal Save.
+  Mapping-only edits also refresh the recovery snapshot. Manifest and midimap are committed
+  as one generation (staging → Ready marker → live swap with `.prev` fallback), so a crash
+  mid-write never leaves a torn map or mismatched track-order assignments.
 - **MCP: `add_automation_lane` no longer makes a volume lane for a target it doesn't know.**
   An unrecognised target — a typo, `"plugin_param"` (that's `add_plugin_param_automation`'s
   job), anything else — is refused with an error naming the valid ones, instead of quietly
