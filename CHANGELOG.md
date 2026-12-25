@@ -141,6 +141,12 @@ Entry categories: `Added`, `Changed`, `Fixed`, `Removed`.
 
 ### Fixed
 
+- **History open-as-copy can be retried after a failed first attempt** (#1098). Opening a
+  version as a copy stages the history beside the destination and publishes only after
+  checkout succeeds. A failed copy (missing media, I/O error) leaves the destination
+  unused, so restoring the cause and retrying the same path works without restarting Nota;
+  the source project's history is left intact. A destination that already has unrelated
+  files is still refused.
 - **Controller overrides: empty project copy kept after the last reset** (#1101). When
   Back to default clears the last project override, Nota still writes
   `controlleroverrides.json` with an empty captured copy (`global: true`). Restoring that

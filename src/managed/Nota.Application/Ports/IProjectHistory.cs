@@ -68,7 +68,10 @@ public readonly record struct ProjectHistorySize(long Total, long HistoryOnly);
 
 /// <summary>History is unreadable (damaged, or from a newer Nota) or a version can't be
 /// restored (its files are missing). The working copy is never touched when this is thrown.</summary>
-public sealed class ProjectHistoryException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class ProjectHistoryException(string message, Exception? inner = null) : Exception(message, inner)
+{
+    public bool DestinationInUse { get; init; }
+}
 
 /// <summary>Version history of a <c>.nota</c> bundle, kept inside the bundle. A version is
 /// recorded on each explicit save; switching restores a version's files into the bundle
@@ -106,6 +109,13 @@ public interface IProjectHistory
     /// <summary>Carries the history, with every file its versions need, from one bundle to
     /// another (Save As). No-op when <paramref name="fromBundle"/> has no history.</summary>
     void CopyTo(string fromBundle, string toBundle);
+
+    /// <summary>Opens <paramref name="versionId"/> as a new project: copies the source
+    /// history into an empty destination and checks that version out. Stages beside the
+    /// destination and publishes only on success (#1098), so a failed attempt leaves the
+    /// destination unused and the same path can be retried. Refuses a destination that
+    /// already has files (unrelated content stays protected).</summary>
+    void OpenVersionAsCopy(string fromBundle, string toBundle, string versionId);
 
     ProjectHistorySize Size(string bundleDir);
 }

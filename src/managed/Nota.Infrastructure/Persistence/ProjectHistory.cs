@@ -16,6 +16,9 @@
 // by content, so a sample shared by twenty versions is one file). Checkout writes a
 // version's top-level files back; the binaries are already there. A save prunes binaries no
 // version needs (BundleContent.PruneUnreferenced asks PinnedBinaries).
+//
+// OpenVersionAsCopy (#1098) validates checkout in private staging before publishing.
+// Existing empty destinations keep their directory identity and access controls.
 
 using System;
 using System.Collections.Generic;
@@ -30,14 +33,57 @@ using Nota.Application.Localization;
 
 namespace Nota.Infrastructure;
 
+/// <summary>Where a test may abort <see cref="ProjectHistory.OpenVersionAsCopy"/> to
+/// simulate a first-attempt failure without touching a real full disk.</summary>
+public enum HistoryCopyFailPoint
+{
+    None,
+    /// <summary>After history files are staged, before binaries are copied.</summary>
+    AfterHistoryFiles,
+    /// <summary>After the staged copy is complete, before checkout validates the version.</summary>
+    BeforeCheckout,
+    /// <summary>After checkout succeeds, before the staging folder is published.</summary>
+    BeforePublish,
+    /// <summary>After the first file is published into an existing destination.</summary>
+    DuringPublish,
+}
+
 public sealed partial class ProjectHistory : IProjectHistory
 {
     public const string HistoryDir = ".history";
     private const string VersionsFile = "versions.json";
     private const string ObjectsDir = "objects";
     private const int HistoryFormat = 1;
+    /// <summary>Private staging prefix for <see cref="OpenVersionAsCopy"/>.</summary>
+    public const string OpenCopyStagingPrefix = ".nota-opencopy-";
 
     private static readonly object Gate = new();
+
+    /// <summary>Test hook: throw at this point so a first OpenVersionAsCopy fails and a
+    /// retry (after clearing the hook) must succeed without restarting the process.</summary>
+    public HistoryCopyFailPoint TestFailPoint { get; set; }
+
+    /// <summary>Test hook: after confirming the destination has no unrelated entries,
+    /// before publication or failure cleanup. A test can plant a concurrent file here.</summary>
+    public Action<string>? TestAfterEmptyDestinationCheck { get; set; }
+
+    /// <summary>Test hook: after publishing the payload into an existing destination,
+    /// immediately before moving the manifest into place.</summary>
+    public Action<string>? TestBeforeCopyManifestPublish { get; set; }
+
+    /// <summary>Test hook: immediately after moving the manifest into place and before
+    /// deleting the rollback journal (simulates a crash in the commit-cleanup window).</summary>
+    public Action<string>? TestAfterCopyManifestPublish { get; set; }
+
+    /// <summary>Test hook: immediately before moving an owned published file out of the
+    /// destination during failure rollback or retry recovery.</summary>
+    public Action<string>? TestBeforeCopyRollbackFile { get; set; }
+
+    /// <summary>Test hook: after moving a candidate to staging, before verifying its ownership there.</summary>
+    public Action<string>? TestAfterCopyRollbackFileParked { get; set; }
+
+    /// <summary>Test hook: immediately before persisting a copy rollback journal.</summary>
+    public Action<string>? TestBeforeWriteCopyRollbackJournal { get; set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -133,39 +179,7 @@ public sealed partial class ProjectHistory : IProjectHistory
 
     public void Checkout(string bundleDir, string versionId)
     {
-        lock (Gate)
-        {
-            var doc = Load(bundleDir) ?? throw new ProjectHistoryException("This project has no version history.");
-            var node = Find(doc, versionId) ?? throw new ProjectHistoryException("That version no longer exists.");
-            if (node.ProjectFormat > ProjectService.CurrentFormatVersion)
-                throw new ProjectHistoryException(
-                    Loc.F("persistence.project_history.this_version_was_saved_by", node.AppVersion));
-
-            // Read and check everything before touching the working copy.
-            var contents = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            int missing = 0;
-            foreach (var (name, hash) in node.Files)
-            {
-                var bytes = ReadObject(bundleDir, hash);
-                if (bytes is null) missing++;
-                else contents[name] = bytes;
-            }
-            missing += node.Binaries.Count(rel => !File.Exists(Path.Combine(bundleDir, rel)));
-            if (missing > 0)
-                throw new ProjectHistoryException($"This version can't be restored: {missing} of its files are missing.");
-
-            foreach (var name in SnapshotFileNames(bundleDir))
-                if (!contents.ContainsKey(name))
-                    File.Delete(Path.Combine(bundleDir, name));   // a sidecar this version didn't have
-            foreach (var (name, bytes) in contents.Where(kv => kv.Key != ProjectService.ManifestName))
-                BundleContent.WriteAtomic(Path.Combine(bundleDir, name), tmp => File.WriteAllBytes(tmp, bytes));
-            // The manifest last: until it lands, the bundle still opens as the previous state.
-            if (contents.TryGetValue(ProjectService.ManifestName, out var manifest))
-                BundleContent.WriteAtomic(Path.Combine(bundleDir, ProjectService.ManifestName), tmp => File.WriteAllBytes(tmp, manifest));
-
-            doc.Head = node.Id;
-            Store(bundleDir, doc);
-        }
+        lock (Gate) { CheckoutCore(bundleDir, versionId); }
     }
 
     public void SetLabel(string bundleDir, string versionId, string? label)
@@ -216,25 +230,29 @@ public sealed partial class ProjectHistory : IProjectHistory
 
     public void CopyTo(string fromBundle, string toBundle)
     {
+        lock (Gate) { CopyToCore(fromBundle, toBundle); }
+    }
+
+    public void OpenVersionAsCopy(string fromBundle, string toBundle, string versionId)
+    {
         lock (Gate)
         {
-            var doc = Load(fromBundle);
-            if (doc is null) return;
-            string src = Path.Combine(fromBundle, HistoryDir), dst = Path.Combine(toBundle, HistoryDir);
-            foreach (var file in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+            var transaction = new DirectoryCopyTransaction(new CopyTransactionHooks(
+                TestFailPoint,
+                TestAfterEmptyDestinationCheck,
+                TestBeforeCopyManifestPublish,
+                TestAfterCopyManifestPublish,
+                TestBeforeCopyRollbackFile,
+                TestAfterCopyRollbackFileParked,
+                TestBeforeWriteCopyRollbackJournal));
+
+            transaction.Execute(fromBundle, toBundle, staging =>
             {
-                string to = Path.Combine(dst, Path.GetRelativePath(src, file));
-                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                if (!File.Exists(to)) File.Copy(file, to);
-            }
-            File.Copy(Path.Combine(src, VersionsFile), Path.Combine(dst, VersionsFile), overwrite: true);
-            foreach (var rel in doc.Versions.SelectMany(v => v.Binaries).Distinct())
-            {
-                string from = Path.Combine(fromBundle, rel), to = Path.Combine(toBundle, rel);
-                if (File.Exists(to) || !File.Exists(from)) continue;
-                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                BundleContent.WriteAtomic(to, tmp => File.Copy(from, tmp));
-            }
+                CopyToCore(fromBundle, staging, TestFailPoint);
+                FailIf(HistoryCopyFailPoint.BeforeCheckout);
+                CheckoutCore(staging, versionId);
+                FailIf(HistoryCopyFailPoint.BeforePublish);
+            });
         }
     }
 
@@ -471,6 +489,69 @@ public sealed partial class ProjectHistory : IProjectHistory
     }
 
     // --- helpers -----------------------------------------------------------
+
+    private void CopyToCore(string fromBundle, string toBundle, HistoryCopyFailPoint failAt = HistoryCopyFailPoint.None)
+    {
+        var doc = Load(fromBundle);
+        if (doc is null) return;
+        string src = Path.Combine(fromBundle, HistoryDir), dst = Path.Combine(toBundle, HistoryDir);
+        foreach (var file in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+        {
+            string to = Path.Combine(dst, Path.GetRelativePath(src, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            if (!File.Exists(to)) File.Copy(file, to);
+        }
+        File.Copy(Path.Combine(src, VersionsFile), Path.Combine(dst, VersionsFile), overwrite: true);
+        if (failAt == HistoryCopyFailPoint.AfterHistoryFiles)
+            throw new IOException($"history copy test barrier: {failAt}");
+        foreach (var rel in doc.Versions.SelectMany(v => v.Binaries).Distinct())
+        {
+            string from = Path.Combine(fromBundle, rel), to = Path.Combine(toBundle, rel);
+            if (File.Exists(to) || !File.Exists(from)) continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            BundleContent.WriteAtomic(to, tmp => File.Copy(from, tmp));
+        }
+    }
+
+    private static void CheckoutCore(string bundleDir, string versionId)
+    {
+        var doc = Load(bundleDir) ?? throw new ProjectHistoryException("This project has no version history.");
+        var node = Find(doc, versionId) ?? throw new ProjectHistoryException("That version no longer exists.");
+        if (node.ProjectFormat > ProjectService.CurrentFormatVersion)
+            throw new ProjectHistoryException(
+                Loc.F("persistence.project_history.this_version_was_saved_by", node.AppVersion));
+
+        // Read and check everything before touching the working copy.
+        var contents = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        int missing = 0;
+        foreach (var (name, hash) in node.Files)
+        {
+            var bytes = ReadObject(bundleDir, hash);
+            if (bytes is null) missing++;
+            else contents[name] = bytes;
+        }
+        missing += node.Binaries.Count(rel => !File.Exists(Path.Combine(bundleDir, rel)));
+        if (missing > 0)
+            throw new ProjectHistoryException($"This version can't be restored: {missing} of its files are missing.");
+
+        foreach (var name in SnapshotFileNames(bundleDir))
+            if (!contents.ContainsKey(name))
+                File.Delete(Path.Combine(bundleDir, name));   // a sidecar this version didn't have
+        foreach (var (name, bytes) in contents.Where(kv => kv.Key != ProjectService.ManifestName))
+            BundleContent.WriteAtomic(Path.Combine(bundleDir, name), tmp => File.WriteAllBytes(tmp, bytes));
+        // The manifest last: until it lands, the bundle still opens as the previous state.
+        if (contents.TryGetValue(ProjectService.ManifestName, out var manifest))
+            BundleContent.WriteAtomic(Path.Combine(bundleDir, ProjectService.ManifestName), tmp => File.WriteAllBytes(tmp, manifest));
+
+        doc.Head = node.Id;
+        Store(bundleDir, doc);
+    }
+
+    private void FailIf(HistoryCopyFailPoint point)
+    {
+        if (TestFailPoint == point)
+            throw new IOException($"history copy test barrier: {point}");
+    }
 
     private static Node? Find(HistoryDoc doc, string? id)
         => id is null ? null : doc.Versions.FirstOrDefault(v => v.Id == id);
