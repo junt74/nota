@@ -62,6 +62,11 @@ public sealed partial class ProjectHistory : IProjectHistory
     /// retry (after clearing the hook) must succeed without restarting the process.</summary>
     public HistoryCopyFailPoint TestFailPoint { get; set; }
 
+    /// <summary>Test hook: after confirming the destination is still empty, before any
+    /// destination delete that a buggy cleanup might perform. A test plants a concurrent
+    /// file here to prove failure cleanup must not touch the destination.</summary>
+    public Action<string>? TestAfterEmptyDestinationCheck { get; set; }
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -231,20 +236,49 @@ public sealed partial class ProjectHistory : IProjectHistory
                 FailIf(HistoryCopyFailPoint.BeforeCheckout);
                 CheckoutCore(staging, versionId);
                 FailIf(HistoryCopyFailPoint.BeforePublish);
-
-                // Publish only after checkout: destination stays unused on failure.
-                if (Directory.Exists(toBundle)) Directory.Delete(toBundle, recursive: false);
-                Directory.Move(staging, toBundle);
+                PublishStagedCopy(staging, toBundle);
                 staging = "";
             }
             catch
             {
+                // All pre-publish writes are in staging. Never delete or clear the destination:
+                // another process may have created files there after our emptiness check (Gate
+                // is process-local). Leave the destination alone and report the error for retry.
                 TryDeleteDir(staging);
-                // Never leave a half-written destination that would block a retry.
-                if (Directory.Exists(toBundle) && !Directory.EnumerateFileSystemEntries(toBundle).Any())
-                    TryDeleteDir(toBundle);
+                if (TestAfterEmptyDestinationCheck is { } plant
+                    && Directory.Exists(toBundle)
+                    && !Directory.EnumerateFileSystemEntries(toBundle).Any())
+                    plant(toBundle);
                 throw;
             }
+        }
+    }
+
+    /// <summary>Promotes a finished staging tree to <paramref name="toBundle"/>. Refuses if the
+    /// destination gained entries since the opening check; never deletes nonempty content.</summary>
+    private void PublishStagedCopy(string staging, string toBundle)
+    {
+        if (Directory.Exists(toBundle))
+        {
+            if (DestinationHasEntries(toBundle))
+                throw new ProjectHistoryException("Choose a new name for the copy.");
+            // Empty dir must be removed before Move (Windows cannot replace a directory).
+            // Re-check after the test hook: a concurrent file must not be deleted.
+            TestAfterEmptyDestinationCheck?.Invoke(toBundle);
+            if (DestinationHasEntries(toBundle))
+                throw new ProjectHistoryException("Choose a new name for the copy.");
+            try { Directory.Delete(toBundle, recursive: false); }
+            catch (IOException)
+            {
+                // Became nonempty between the re-check and Delete — leave it alone.
+                throw new ProjectHistoryException("Choose a new name for the copy.");
+            }
+        }
+        try { Directory.Move(staging, toBundle); }
+        catch (IOException)
+        {
+            // Destination appeared or Move failed — leave destination alone; caller cleans staging.
+            throw new ProjectHistoryException("Choose a new name for the copy.");
         }
     }
 

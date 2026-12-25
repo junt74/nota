@@ -173,6 +173,41 @@ internal static class Rel014HistoryCopyRetryTests
             yield return (refused && File.Exists(userFile) && File.ReadAllText(userFile) == "keep me",
                 "nonempty destination with an unrelated file is refused and left intact");
 
+            // ---- TOCTOU: file planted after empty check / before cleanup must survive ----
+            // Gate is process-local; another process may create a file in an empty destination
+            // between the emptiness check and a buggy recursive delete. Failure cleanup must
+            // delete ONLY staging. (On 808fc418 the catch deleted an empty destination after
+            // the hook planted a file — this check FAILED there.)
+            string raceDst = Path.Combine(root, "Race.nota");
+            Directory.CreateDirectory(raceDst);
+            string racer = Path.Combine(raceDst, "racer.txt");
+            history.TestFailPoint = HistoryCopyFailPoint.BeforeCheckout;
+            history.TestAfterEmptyDestinationCheck = d => File.WriteAllText(Path.Combine(d, "racer.txt"), "keep");
+            bool raceFailed = false;
+            try { history.OpenVersionAsCopy(src, raceDst, versionA!); }
+            catch (IOException) { raceFailed = true; }
+            history.TestFailPoint = HistoryCopyFailPoint.None;
+            history.TestAfterEmptyDestinationCheck = null;
+            yield return (raceFailed, "TOCTOU plant: first attempt still fails");
+            yield return (File.Exists(racer) && File.ReadAllText(racer) == "keep",
+                "TOCTOU plant: concurrent destination file survives failed-attempt cleanup");
+            yield return (!LeftoverStaging(root), "TOCTOU plant: staging cleaned");
+            yield return (FingerprintHistory(src) == fpBefore,
+                "TOCTOU plant: source history fingerprint unchanged");
+
+            // ---- Publish race: destination gains a file before Move — leave it, clean staging ----
+            string pubRace = Path.Combine(root, "PublishRace.nota");
+            Directory.CreateDirectory(pubRace);
+            string pubRacer = Path.Combine(pubRace, "appeared.txt");
+            history.TestAfterEmptyDestinationCheck = d => File.WriteAllText(Path.Combine(d, "appeared.txt"), "keep");
+            bool pubRefused = false;
+            try { history.OpenVersionAsCopy(src, pubRace, versionA!); }
+            catch (ProjectHistoryException) { pubRefused = true; }
+            history.TestAfterEmptyDestinationCheck = null;
+            yield return (pubRefused && File.Exists(pubRacer) && File.ReadAllText(pubRacer) == "keep",
+                "publish race: destination file that appeared before Move is kept");
+            yield return (!LeftoverStaging(root), "publish race: staging cleaned after refused publish");
+
             // ---- Opening B (no unique WAV dependency) still works ----
             string justB = Path.Combine(root, "JustB.nota");
             history.OpenVersionAsCopy(src, justB, versionB!);
