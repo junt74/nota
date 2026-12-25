@@ -56,7 +56,8 @@ public sealed partial class ProjectHistory : IProjectHistory
     private const string VersionsFile = "versions.json";
     private const string ObjectsDir = "objects";
     private const int HistoryFormat = 1;
-    private const int CopyRollbackFormat = 1;
+    // Version 2 can reference parked files that older cleanup code would remove.
+    private const int CopyRollbackFormat = 2;
     private const string CopyRollbackFile = "rollback.json";
     private const string CopyRollbackLockFile = "rollback.lock";
     /// <summary>Private staging prefix for <see cref="OpenVersionAsCopy"/>.</summary>
@@ -79,6 +80,9 @@ public sealed partial class ProjectHistory : IProjectHistory
     /// <summary>Test hook: immediately before moving an owned published file out of the
     /// destination during failure rollback or retry recovery.</summary>
     public Action<string>? TestBeforeCopyRollbackFile { get; set; }
+
+    /// <summary>Test hook: after moving a candidate to staging, before verifying its ownership there.</summary>
+    public Action<string>? TestAfterCopyRollbackFileParked { get; set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -314,7 +318,7 @@ public sealed partial class ProjectHistory : IProjectHistory
             TestBeforeCopyManifestPublish?.Invoke(destination);
             PublishFile(manifest, Path.Combine(destination, ProjectService.ManifestName));
         }
-        catch
+        catch (Exception publicationError)
         {
             // Roll back only items still confirmed owned by this attempt. If an owned item
             // cannot be rolled back (e.g. a concurrent handle without delete sharing), keep a
@@ -341,12 +345,16 @@ public sealed partial class ProjectHistory : IProjectHistory
             if (unresolvedFiles.Count > 0 || unresolvedDirs.Count > 0)
             {
                 TryDeleteDir(staging);
-                if (TryWriteRollbackJournal(stagingRoot, new CopyRollbackJournal
-                    {
-                        Files = unresolvedFiles,
-                        Directories = unresolvedDirs,
-                    }))
-                    retainStagingForRecovery = true;
+                // Keep parked files even if I/O errors prevent persisting the journal.
+                retainStagingForRecovery = true;
+                bool written = TryWriteRollbackJournal(stagingRoot, new CopyRollbackJournal
+                {
+                    Files = unresolvedFiles,
+                    Directories = unresolvedDirs,
+                });
+                if (!written || unresolvedFiles.Any(file => file.ParkedName is not null))
+                    throw new IOException($"The history copy could not finish recovery. Files were preserved in '{stagingRoot}'.",
+                        publicationError);
             }
             throw;
         }
@@ -751,6 +759,7 @@ public sealed partial class ProjectHistory : IProjectHistory
         public long Length { get; set; }
         public long LastWriteStamp { get; set; }
         public string Sha256 { get; set; } = "";
+        public string? ParkedName { get; set; }
     }
 
     private sealed class PublishedDirectoryRecord
@@ -838,7 +847,7 @@ public sealed partial class ProjectHistory : IProjectHistory
                 CopyRollbackJournal? journal;
                 try { journal = JsonSerializer.Deserialize<CopyRollbackJournal>(File.ReadAllText(journalPath), JsonOpts); }
                 catch (JsonException) { continue; }
-                if (journal is null || journal.Format != CopyRollbackFormat || !AllJournalPathsValid(journal))
+                if (journal is null || journal.Format is not (1 or CopyRollbackFormat) || !AllJournalPathsValid(journal))
                     continue;
 
                 TryDeleteDir(Path.Combine(journalDir, "bundle"));
@@ -891,6 +900,9 @@ public sealed partial class ProjectHistory : IProjectHistory
 
     private static void DeleteRecoveredJournalDirectory(string journalDir, string journalPath)
     {
+        if (Directory.EnumerateFileSystemEntries(journalDir, "rb-*").Any())
+            throw new IOException($"Unresolved history copy files were preserved in '{journalDir}'.");
+
         foreach (string entry in Directory.EnumerateFileSystemEntries(journalDir))
         {
             if (SamePath(entry, journalPath)) continue;
@@ -920,7 +932,9 @@ public sealed partial class ProjectHistory : IProjectHistory
     }
 
     private static bool AllJournalPathsValid(CopyRollbackJournal journal)
-        => journal.Files.All(f => TrySplitSafeRelativeSegments(f.RelativePath, out _))
+        => journal.Files.All(f => TrySplitSafeRelativeSegments(f.RelativePath, out _)
+            && (f.ParkedName is null || (f.ParkedName.StartsWith("rb-", StringComparison.Ordinal)
+                && Guid.TryParseExact(f.ParkedName[3..], "N", out _))))
            && journal.Directories.All(d => TrySplitSafeRelativeSegments(d.RelativePath, out _));
 
     private static bool TrySplitSafeRelativeSegments(string relativePath, out string[] segments)
@@ -975,6 +989,16 @@ public sealed partial class ProjectHistory : IProjectHistory
         if (!TrySplitSafeRelativeSegments(record.RelativePath, out var segments))
             return RollbackResult.Foreign;
 
+        string fullPath = Path.Combine(destination, Path.Combine(segments));
+        if (record.ParkedName is not null)
+        {
+            var result = FinishParkedRollback(destination, scratchDir, knownDirectories, record, segments, fullPath, out error);
+            if (result != RollbackResult.Removed)
+                return result;
+            // A failed move can leave a link at both paths. After handling the parked
+            // link, inspect the original path again instead of assuming it is gone.
+        }
+
         switch (CheckContainedParents(destination, segments, knownDirectories, out error))
         {
             case ParentStatus.Missing: return RollbackResult.Removed;
@@ -982,7 +1006,6 @@ public sealed partial class ProjectHistory : IProjectHistory
             case ParentStatus.Blocked: return RollbackResult.Blocked;
         }
 
-        string fullPath = Path.Combine(destination, Path.Combine(segments));
         switch (InspectFileOwnership(fullPath, record, out error))
         {
             case FileOwnership.Missing: return RollbackResult.Removed;
@@ -990,15 +1013,15 @@ public sealed partial class ProjectHistory : IProjectHistory
             case FileOwnership.Blocked: return RollbackResult.Blocked;
         }
 
-        string parked = Path.Combine(scratchDir, "rb-" + Guid.NewGuid().ToString("N"));
+        string parkedName = "rb-" + Guid.NewGuid().ToString("N");
+        string parked = Path.Combine(scratchDir, parkedName);
         try
         {
             TestBeforeCopyRollbackFile?.Invoke(fullPath);
+            // Some filesystems can create the target link successfully and then fail
+            // to unlink the source. Record the candidate even if File.Move throws.
+            record.ParkedName = parkedName;
             File.Move(fullPath, parked, overwrite: false);
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return RollbackResult.Removed;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1006,16 +1029,50 @@ public sealed partial class ProjectHistory : IProjectHistory
             return RollbackResult.Blocked;
         }
 
-        // Guard against a concurrent atomic replace between ownership inspection and File.Move.
-        if (InspectFileOwnership(parked, record, out _) == FileOwnership.Foreign)
+        TestAfterCopyRollbackFileParked?.Invoke(fullPath);
+        return FinishParkedRollback(destination, scratchDir, knownDirectories, record, segments, fullPath, out error);
+    }
+
+    private static RollbackResult FinishParkedRollback(
+        string destination, string scratchDir, IReadOnlyList<PublishedDirectoryRecord> knownDirectories,
+        PublishedFileRecord record, string[] segments, string originalPath, out Exception? error)
+    {
+        string parked = Path.Combine(scratchDir, record.ParkedName!);
+        var ownership = InspectFileOwnership(parked, record, out error);
+        if (ownership == FileOwnership.Missing)
         {
-            try { File.Move(parked, fullPath, overwrite: false); } catch { /* another writer already took fullPath */ }
+            record.ParkedName = null;
+            return RollbackResult.Removed;
+        }
+        if (ownership == FileOwnership.Blocked)
+            return RollbackResult.Blocked;
+
+        try
+        {
+            if (ownership == FileOwnership.Owned)
+            {
+                ClearReadOnlyFileIfWindows(parked);
+                File.Delete(parked);
+                record.ParkedName = null;
+                return RollbackResult.Removed;
+            }
+
+            // Another writer replaced the file before it was parked. If it is no
+            // longer safe to restore the path, let recovery retry without losing it.
+            if (CheckContainedParents(destination, segments, knownDirectories, out error) != ParentStatus.Ok)
+            {
+                error ??= new IOException($"A history copy file could not be restored from '{parked}'.");
+                return RollbackResult.Blocked;
+            }
+            File.Move(parked, originalPath, overwrite: false);
+            record.ParkedName = null;
             return RollbackResult.Foreign;
         }
-
-        ClearReadOnlyFileIfWindows(parked);
-        TryDelete(parked);
-        return RollbackResult.Removed;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = new IOException($"A history copy file could not be recovered from '{parked}'.", ex);
+            return RollbackResult.Blocked;
+        }
     }
 
     private static FileOwnership InspectFileOwnership(string path, PublishedFileRecord record, out Exception? error)
@@ -1053,7 +1110,7 @@ public sealed partial class ProjectHistory : IProjectHistory
     private static bool MatchesFileMetadata(in PathSnapshot actual, PublishedFileRecord expected)
     {
         if (actual.IsReparsePoint || !actual.IsRegularFile) return false;
-        if (expected.Identity is { } expectedId && actual.Identity is { } actualId && actualId != expectedId)
+        if (expected.Identity is not { } expectedId || actual.Identity != expectedId)
             return false;
         return actual.Length == expected.Length && actual.LastWriteStamp == expected.LastWriteStamp;
     }

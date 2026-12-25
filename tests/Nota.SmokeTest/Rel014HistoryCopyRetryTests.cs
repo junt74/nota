@@ -280,6 +280,66 @@ internal static class Rel014HistoryCopyRetryTests
                 && !LeftoverStaging(replacedAtomic),
                 "publish rollback: atomically replaced published files (changed or identical bytes) survive");
 
+            // Two writers can take the path during rollback: one before we park the
+            // payload and another before we try to restore the first writer's file.
+            string doubleRace = Path.Combine(root, "RollbackDoubleRace.nota");
+            Directory.CreateDirectory(doubleRace);
+            string doubleRaceSample = Path.GetFullPath(Path.Combine(doubleRace, uniqueSampleRel));
+            var pathComparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publication failure");
+            history.TestBeforeCopyRollbackFile = path =>
+            {
+                if (!string.Equals(path, doubleRaceSample, pathComparison)) return;
+                string replacement = Path.Combine(root, "rollback-replacement.tmp");
+                File.WriteAllText(replacement, "first writer");
+                File.Move(replacement, path, overwrite: true);
+            };
+            history.TestAfterCopyRollbackFileParked = path =>
+            {
+                if (string.Equals(path, doubleRaceSample, pathComparison))
+                    File.WriteAllText(path, "second writer");
+            };
+            bool doubleRaceFailed = false;
+            try { history.OpenVersionAsCopy(src, doubleRace, versionA!); }
+            catch (IOException) { doubleRaceFailed = true; }
+            finally
+            {
+                history.TestBeforeCopyManifestPublish = null;
+                history.TestBeforeCopyRollbackFile = null;
+                history.TestAfterCopyRollbackFileParked = null;
+            }
+
+            string? parkedForeign = Directory.EnumerateDirectories(doubleRace, ProjectHistory.OpenCopyStagingPrefix + "*")
+                .SelectMany(directory => Directory.EnumerateFiles(directory, "rb-*")).SingleOrDefault();
+            yield return (doubleRaceFailed && parkedForeign is not null
+                && File.ReadAllText(parkedForeign) == "first writer"
+                && File.ReadAllText(doubleRaceSample) == "second writer",
+                "rollback double race: both writers' files are kept when the original path is occupied");
+
+            var doubleRaceRecovery = new ProjectHistory("0.0.0-rel014");
+            bool occupiedRestoreFailed = false;
+            try { doubleRaceRecovery.OpenVersionAsCopy(src, doubleRace, versionA!); }
+            catch (IOException) { occupiedRestoreFailed = true; }
+            yield return (occupiedRestoreFailed && parkedForeign is not null && File.Exists(parkedForeign)
+                && File.ReadAllText(parkedForeign) == "first writer"
+                && File.ReadAllText(doubleRaceSample) == "second writer",
+                "rollback double race: a failed recovery keeps both files");
+
+            File.Delete(doubleRaceSample);
+            bool restoredFileBlocksCopy = false;
+            try { doubleRaceRecovery.OpenVersionAsCopy(src, doubleRace, versionA!); }
+            catch (ProjectHistoryException ex) when (ex.DestinationInUse) { restoredFileBlocksCopy = true; }
+            yield return (restoredFileBlocksCopy && File.ReadAllText(doubleRaceSample) == "first writer"
+                && !LeftoverStaging(doubleRace),
+                "rollback double race: recovery safely restores the parked file when the path is free");
+
+            File.Delete(doubleRaceSample);
+            // Recovery left the restored file's directory in place along with the file.
+            Directory.Delete(Path.GetDirectoryName(doubleRaceSample)!, recursive: false);
+            doubleRaceRecovery.OpenVersionAsCopy(src, doubleRace, versionA!);
+            yield return (doubleRaceRecovery.Read(doubleRace).Head == versionA && !LeftoverStaging(doubleRace),
+                "rollback double race: same-path copy succeeds after both conflicts are resolved");
+
             // ---- Failed rollback recovery: retry at same path succeeds once cause is removed ----
             string rollbackRetry = Path.Combine(root, "RollbackRetry.nota");
             Directory.CreateDirectory(rollbackRetry);
