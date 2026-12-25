@@ -11486,8 +11486,10 @@ Console.WriteLine("-- M7-7: crash recovery --");
     // #1037: when the MIDI Learn body is supplied, it rides in the recovery bundle.
     const string probeMap = "[]";
     Check(recSvc.Autosave(doc, engine.Audio, null, probeMap), "autosave writes when midimap appears");
-    Check(System.IO.File.Exists(System.IO.Path.Combine(rdir, "project.nota", RecoveryService.MidimapSidecarName)),
+    Check(System.IO.File.Exists(System.IO.Path.Combine(recSvc.LiveBundlePath, RecoveryService.MidimapSidecarName)),
         "autosave with midimap writes midimap.json");
+    Check(System.IO.File.Exists(System.IO.Path.Combine(recSvc.LiveBundlePath, RecoveryService.ReadyMarkerName)),
+        "autosave plants a Ready marker on the committed generation");
     Check(!recSvc.Autosave(doc, engine.Audio, null, probeMap), "autosave skips when midimap unchanged too");
 
     var info = new RecoveryService(rdir).PendingRecovery();

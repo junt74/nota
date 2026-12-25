@@ -214,6 +214,12 @@ if (args.Contains("--recovery"))
     return failures == 0 ? 0 : 1;
 }
 
+if (args.Contains("--rel-005"))
+{
+    Rel005MidiLearnRecoveryChecks.Run(Check, Pump);
+    return failures == 0 ? 0 : 1;
+}
+
 if (args.Contains("--appearance"))
 {
     AppearanceChecks.Run(Check, Pump);

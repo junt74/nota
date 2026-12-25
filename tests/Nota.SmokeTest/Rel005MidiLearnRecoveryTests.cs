@@ -2,10 +2,12 @@
 // Copyright (c) 2026 Egor Khindikaynen (Nota). See LICENSES/ for license terms.
 //
 // REL-005 / #1037: project MIDI Learn assignments survive crash recovery, Save As,
-// and restart, matching a normal save. Uses ProjectStateComparer (REL-003). The
-// legacy Autosave path (midimap omitted) must show MidiAssignments diffs — that
-// case fails the equality checks if someone wires recovery without the sidecar.
+// and restart, matching a normal save. Uses ProjectStateComparer (REL-003).
+// Generations commit atomically (staging → live, with .prev fallback); interruption
+// barriers must leave the previous complete snapshot recoverable.
 // Runnable alone: `--rel-005`.
+// Real MidiLearnService load/apply and MainWindow Save As live in ModularUiTest
+// (`--rel-005` there); this harness covers RecoveryService + comparer + crash barriers.
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -52,10 +54,29 @@ internal static class Rel005MidiLearnRecoveryTests
         """;
 
     private const string EmptyMap = "[]";
+    private const string NextMap = """
+        [
+          {
+            "trackIndex": 0,
+            "kind": 3,
+            "deviceIndex": -1,
+            "paramIndex": -1,
+            "sourceKind": 0,
+            "channel": 0,
+            "number": 1,
+            "rangeMin": 0,
+            "rangeMax": 1,
+            "invert": false,
+            "displayName": "Track Volume",
+            "scopeTrackIndex": -1
+          }
+        ]
+        """;
 
     public static IEnumerable<(string title, Func<IEnumerable<(bool ok, string label)>> run)> Sections()
     {
         yield return ("REL-005: MIDI Learn survives recovery / Save As / restart (#1037)", Run);
+        yield return ("REL-005: atomic generation survives mid-write crashes (#1037 P2)", RunAtomicBarriers);
     }
 
     public static IEnumerable<(bool, string)> Run()
@@ -89,7 +110,7 @@ internal static class Rel005MidiLearnRecoveryTests
             legacy.BeginSession();
             yield return (legacy.Autosave(doc, engine.Audio, normalDir),
                 "legacy Autosave writes when the project changed");
-            string legacyBundle = Path.Combine(legacyRec, "project.nota");
+            string legacyBundle = legacy.LiveBundlePath;
             yield return (!File.Exists(Path.Combine(legacyBundle, RecoveryService.MidimapSidecarName)),
                 "legacy Autosave (midimap omitted) leaves no midimap.json — the #1037 gap");
             var legacyVsNormal = ProjectStateComparer.CompareBundles(legacyBundle, normalDir);
@@ -98,7 +119,7 @@ internal static class Rel005MidiLearnRecoveryTests
             yield return (!legacyVsNormal.IsIdentical,
                 $"legacy recovery is not identical to normal save (diffs={legacyVsNormal.Diffs.Count})");
 
-            // ---- Fixed recovery Autosave includes midimap ----
+            // ---- Fixed recovery Autosave includes midimap as one generation ----
             string fixRec = Path.Combine(root, "fixed-recovery");
             var fixedSvc = new RecoveryService(fixRec);
             fixedSvc.BeginSession();
@@ -106,9 +127,13 @@ internal static class Rel005MidiLearnRecoveryTests
                 "fixed Autosave writes when the project changed");
             yield return (!fixedSvc.Autosave(doc, engine.Audio, normalDir, ProjectMap),
                 "fixed Autosave skips when manifest and midimap are unchanged");
-            string fixBundle = Path.Combine(fixRec, "project.nota");
+            string fixBundle = fixedSvc.LiveBundlePath;
             yield return (File.Exists(Path.Combine(fixBundle, RecoveryService.MidimapSidecarName)),
                 "fixed Autosave writes midimap.json into the recovery bundle");
+            yield return (File.Exists(Path.Combine(fixBundle, RecoveryService.ReadyMarkerName)),
+                "fixed Autosave plants a Ready marker on the committed generation");
+            yield return (!Directory.Exists(fixedSvc.StagingBundlePath),
+                "staging directory is gone after a successful commit");
 
             var recoveryVsNormal = ProjectStateComparer.CompareBundles(fixBundle, normalDir);
             yield return (recoveryVsNormal.IsIdentical,
@@ -119,23 +144,19 @@ internal static class Rel005MidiLearnRecoveryTests
                 "recovery midimap keeps project CC7 + master CC11 assignments");
 
             // Mapping-only change must dirty the recovery snapshot.
-            string cleared = EmptyMap;
-            yield return (fixedSvc.Autosave(doc, engine.Audio, normalDir, cleared),
+            yield return (fixedSvc.Autosave(doc, engine.Audio, normalDir, EmptyMap),
                 "mapping-only clear triggers a recovery rewrite");
             yield return (File.ReadAllText(Path.Combine(fixBundle, RecoveryService.MidimapSidecarName)).Trim() == "[]",
                 "deliberate empty map is written as [] (not sidecar absence)");
-            // Restore the assigned map for the three recovery paths below.
             yield return (fixedSvc.Autosave(doc, engine.Audio, normalDir, ProjectMap),
                 "re-assigning mappings triggers another recovery rewrite");
 
             // ---- Path 1: crash recovery (unclean exit → PendingRecovery → load) ----
-            // Leave the session marker (no EndSessionClean) and open via a fresh service.
             var afterCrash = new RecoveryService(fixRec);
             var pending = afterCrash.PendingRecovery();
             yield return (pending is not null, "unclean exit exposes PendingRecovery");
             string recoveredDir = Path.Combine(root, "recovered.nota");
             CopyBundle(pending!.BundlePath, recoveredDir);
-            // Fresh process / engine: reload the recovered bundle + midimap.
             using (var engine2 = new Nota.Engine.Engine())
             {
                 var loaded = ProjectService.Load(recoveredDir);
@@ -150,9 +171,11 @@ internal static class Rel005MidiLearnRecoveryTests
                     "crash recovery: MidiAssignments diffs = 0");
             }
 
-            // ---- Path 2: Save As (copy recovered state to a new bundle) ----
+            // ---- Path 2: Save As (new bundle with the same generation files) ----
             string saveAsDir = Path.Combine(root, "save-as.nota");
             CopyBundle(recoveredDir, saveAsDir);
+            // Drop recovery-only marker so Save As looks like a normal project bundle.
+            try { File.Delete(Path.Combine(saveAsDir, RecoveryService.ReadyMarkerName)); } catch { }
             yield return (AssignmentsMatch(saveAsDir, 7, 11),
                 "after Save As: assignments match (CC7 + CC11)");
             var saveAsVsNormal = ProjectStateComparer.CompareBundles(saveAsDir, normalDir);
@@ -176,18 +199,120 @@ internal static class Rel005MidiLearnRecoveryTests
                     "restart: MidiAssignments diffs = 0");
             }
 
-            // Deliberate removal must not resurrect after a later recovery tick.
             yield return (fixedSvc.Autosave(doc, engine.Audio, normalDir, EmptyMap),
                 "deliberate mapping removal autosaves []");
             var emptyPending = new RecoveryService(fixRec).PendingRecovery();
             yield return (emptyPending is not null && AssignmentsEmpty(emptyPending.BundlePath),
                 "recovery after clear stays empty (no resurrected assignment)");
 
-            // Global controller overrides stay outside the project bundle.
             yield return (!File.Exists(Path.Combine(fixBundle, "overrides.json"))
                           && !File.Exists(Path.Combine(fixBundle, "controlleroverrides.json"))
                           && File.ReadAllText(globalOverrides) == globalFingerprint,
                 "project midimap recovery does not touch global controller overrides");
+
+            // Pre-atomic snapshot without Ready marker remains recoverable (midimap unknown).
+            string oldRec = Path.Combine(root, "pre-atomic");
+            Directory.CreateDirectory(Path.Combine(oldRec, RecoveryService.LiveBundleName));
+            File.WriteAllText(Path.Combine(oldRec, RecoveryService.LiveBundleName, ProjectService.ManifestName),
+                File.ReadAllText(Path.Combine(normalDir, ProjectService.ManifestName)));
+            File.WriteAllText(Path.Combine(oldRec, "session.active"), DateTime.Now.ToString("o"));
+            var oldPending = new RecoveryService(oldRec).PendingRecovery();
+            yield return (oldPending is not null
+                          && !File.Exists(Path.Combine(oldPending.BundlePath, RecoveryService.ReadyMarkerName))
+                          && !File.Exists(Path.Combine(oldPending.BundlePath, RecoveryService.MidimapSidecarName)),
+                "pre-fix snapshot without midimap/Ready is still offered (unknown mapping state)");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    public static IEnumerable<(bool, string)> RunAtomicBarriers()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "nota-rel005-atomic-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var engine = new Nota.Engine.Engine();
+            engine.Tracks.AddInstrument().Name = "A";
+            var transport = new TransportState(120.0, 1.0, false, false);
+            var samples = new SampleProvenance(engine.Tracks);
+            var doc1 = ProjectService.Capture(engine.Project(samples), transport, new List<string>());
+
+            string rdir = Path.Combine(root, "recovery");
+            var svc = new RecoveryService(rdir);
+            svc.BeginSession();
+            yield return (svc.Autosave(doc1, engine.Audio, null, ProjectMap),
+                "seed generation commits with midimap");
+            yield return (AssignmentsMatch(svc.LiveBundlePath, 7, 11)
+                          && File.Exists(Path.Combine(svc.LiveBundlePath, RecoveryService.ReadyMarkerName)),
+                "seed live generation is complete (Ready + CC7/CC11)");
+
+            // Second document: reorder tracks so a torn midimap would bind the wrong track.
+            engine.Tracks.AddInstrument().Name = "B";
+            // Move the first track after the second by renaming for a distinct manifest.
+            engine.Tracks.At(0)!.Name = "A-renamed";
+            var doc2 = ProjectService.Capture(engine.Project(samples), transport, new List<string>());
+
+            foreach (var point in new[]
+                     {
+                         RecoveryFailPoint.AfterStagingManifest,
+                         RecoveryFailPoint.MidMidimapWrite,
+                         RecoveryFailPoint.BeforeCommit,
+                     })
+            {
+                // Reset to a clean committed seed for each barrier.
+                svc.ClearRecovery();
+                svc.BeginSession();
+                svc.TestFailPoint = RecoveryFailPoint.None;
+                svc.Autosave(doc1, engine.Audio, null, ProjectMap);
+                string seedMap = File.ReadAllText(Path.Combine(svc.LiveBundlePath, RecoveryService.MidimapSidecarName));
+
+                svc.TestFailPoint = point;
+                bool threw = false;
+                try { svc.Autosave(doc2, engine.Audio, null, NextMap); }
+                catch (IOException) { threw = true; }
+                yield return (threw, $"barrier {point}: Autosave throws as injected");
+
+                svc.TestFailPoint = RecoveryFailPoint.None;
+                var pending = new RecoveryService(rdir).PendingRecovery();
+                yield return (pending is not null, $"barrier {point}: PendingRecovery still available");
+                yield return (pending is not null && AssignmentsMatch(pending.BundlePath, 7, 11),
+                    $"barrier {point}: recovery keeps previous assignments (CC7+CC11), not NextMap");
+                yield return (pending is not null
+                              && File.ReadAllText(Path.Combine(pending.BundlePath, RecoveryService.MidimapSidecarName)) == seedMap,
+                    $"barrier {point}: midimap body equals the previous complete generation");
+                yield return (pending is not null
+                              && RecoveryService.IsCompleteGeneration(pending.BundlePath),
+                    $"barrier {point}: offered bundle is a complete generation");
+
+                // Staging must not be offered even if it has a Ready marker (BeforeCommit).
+                yield return (!RecoveryService.IsCompleteGeneration(svc.StagingBundlePath)
+                              || pending!.BundlePath != svc.StagingBundlePath,
+                    $"barrier {point}: staging is never the PendingRecovery bundle");
+            }
+
+            // Torn midimap under a forged Ready marker must not load; fall back to .prev.
+            svc.ClearRecovery();
+            svc.BeginSession();
+            svc.Autosave(doc1, engine.Audio, null, ProjectMap);
+            // Build a fake incomplete live: copy seed to prev, then write a torn live by hand.
+            string live = svc.LiveBundlePath;
+            string prev = svc.PrevBundlePath;
+            if (Directory.Exists(prev)) Directory.Delete(prev, true);
+            Directory.Move(live, prev);
+            Directory.CreateDirectory(live);
+            File.Copy(Path.Combine(prev, ProjectService.ManifestName),
+                Path.Combine(live, ProjectService.ManifestName));
+            File.WriteAllText(Path.Combine(live, RecoveryService.MidimapSidecarName), "{\"torn\":");
+            File.WriteAllText(Path.Combine(live, RecoveryService.ReadyMarkerName), "forged");
+            yield return (!RecoveryService.IsCompleteGeneration(live),
+                "forged Ready + torn midimap is not a complete generation");
+            var fallback = new RecoveryService(rdir).PendingRecovery();
+            yield return (fallback is not null && fallback.BundlePath == prev
+                          && AssignmentsMatch(prev, 7, 11),
+                "PendingRecovery falls back to .prev when live midimap is torn");
         }
         finally
         {
