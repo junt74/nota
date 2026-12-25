@@ -141,6 +141,12 @@ Entry categories: `Added`, `Changed`, `Fixed`, `Removed`.
 
 ### Fixed
 
+- **Controller overrides: empty project copy kept after the last reset** (#1101). When
+  Back to default clears the last project override, Nota still writes
+  `controlleroverrides.json` with an empty captured copy (`global: true`). Restoring that
+  version — or reopening the project — no longer inherits today's global Unbind/Pin list,
+  so an assignment the user cleared does not come back after another project changes the
+  globals. Projects that never edited overrides still omit the file and inherit globals.
 - **Crash recovery keeps project MIDI Learn mappings** (#1037). The recovery autosave now
   writes `midimap.json` with the project (including an empty list after a deliberate clear),
   so Recover, Save As and a later reopen restore the same assignments as a normal Save.

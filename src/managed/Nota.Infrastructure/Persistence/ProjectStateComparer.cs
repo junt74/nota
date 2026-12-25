@@ -45,8 +45,9 @@ public sealed class ProjectStateComparison
 }
 
 /// <summary>
-/// Compares two Nota project states (manifest + optional midimap sidecar + optional
-/// binary content hashes) and reports differences by <see cref="ProjectStateCategory"/>.
+/// Compares two Nota project states (manifest + optional midimap / controlleroverrides
+/// sidecars + optional binary content hashes) and reports differences by
+/// <see cref="ProjectStateCategory"/>.
 /// </summary>
 /// <remarks>
 /// <para><b>Array comparison policy</b></para>
@@ -148,7 +149,8 @@ public static class ProjectStateComparer
             $"blob content multiset differs (left={L.Count}, right={R.Count})"));
     }
 
-    /// <summary>Compare two on-disk <c>.nota</c> bundle directories (manifest + midimap + samples/plugin-states).</summary>
+    /// <summary>Compare two on-disk <c>.nota</c> bundle directories (manifest + midimap +
+    /// controlleroverrides + samples/plugin-states).</summary>
     public static ProjectStateComparison CompareBundles(string leftDir, string rightDir)
     {
         if (leftDir is null) throw new ArgumentNullException(nameof(leftDir));
@@ -162,13 +164,28 @@ public static class ProjectStateComparer
             return JsonNode.Parse(File.ReadAllText(path));
         }
 
-        return Compare(
+        var comparison = Compare(
             LoadRequiredManifest(leftDir),
             LoadRequiredManifest(rightDir),
             LoadMidiMap(leftDir),
             LoadMidiMap(rightDir),
             HashBlobs(leftDir),
             HashBlobs(rightDir));
+
+        // controlleroverrides.json: absent ≠ empty captured copy (#1101 / REL-006).
+        var diffs = comparison.Diffs.ToList();
+        CompareControllerOverrides(
+            TryLoadJson(Path.Combine(leftDir, "controlleroverrides.json")),
+            TryLoadJson(Path.Combine(rightDir, "controlleroverrides.json")),
+            diffs);
+        return new ProjectStateComparison(diffs);
+    }
+
+    private static JsonNode? TryLoadJson(string path)
+    {
+        if (!File.Exists(path)) return null;
+        try { return JsonNode.Parse(File.ReadAllText(path)); }
+        catch (System.Text.Json.JsonException) { return null; }
     }
 
     /// <summary>Load <c>project.json</c> or throw naming the missing path (never treat absence as empty).</summary>
@@ -220,6 +237,68 @@ public static class ProjectStateComparer
             L.Length == 0 ? "mapping list added"
             : R.Length == 0 ? "mapping list removed"
             : "MIDI Learn assignments differ"));
+    }
+
+    // ---- Controller overrides (#1101) --------------------------------------
+    // Absent file = never captured (inherit globals). Present file — including
+    // empty with "global": true — is a project copy. Those must not compare equal.
+
+    private static void CompareControllerOverrides(JsonNode? left, JsonNode? right, List<ProjectStateDiff> diffs)
+    {
+        bool leftPresent = left is not null;
+        bool rightPresent = right is not null;
+        if (!leftPresent && !rightPresent) return;
+        if (leftPresent != rightPresent)
+        {
+            diffs.Add(new ProjectStateDiff(
+                ProjectStateCategory.MidiAssignments,
+                "$.controlleroverrides",
+                leftPresent ? "controller overrides removed (project copy → unset)"
+                            : "controller overrides added (unset → project copy)"));
+            return;
+        }
+
+        string L = CanonicalControllerOverrides(left);
+        string R = CanonicalControllerOverrides(right);
+        if (L == R) return;
+        diffs.Add(new ProjectStateDiff(
+            ProjectStateCategory.MidiAssignments,
+            "$.controlleroverrides",
+            "controller override assignments differ"));
+    }
+
+    private static string CanonicalControllerOverrides(JsonNode? node)
+    {
+        if (node is not JsonObject obj) return "";
+        bool global = obj["global"]?.GetValue<bool>() ?? false;
+        static string TargetKey(JsonNode? t)
+        {
+            if (t is not JsonObject o) return "";
+            return string.Join('|',
+                o["kind"]?.ToJsonString() ?? "",
+                o["track"]?.ToJsonString() ?? "-1",
+                o["param"]?.ToJsonString() ?? "-1",
+                o["device"]?.ToJsonString() ?? "-1",
+                o["sub"]?.ToJsonString() ?? "-1");
+        }
+        var unbinds = new List<string>();
+        if (obj["unbind"] is JsonArray ua)
+            foreach (var u in ua) unbinds.Add(TargetKey(u));
+        unbinds.Sort(StringComparer.Ordinal);
+        var pins = new List<string>();
+        if (obj["pin"] is JsonArray pa)
+        {
+            foreach (var p in pa)
+            {
+                if (p is not JsonObject po) continue;
+                pins.Add(string.Join('|',
+                    po["profile"]?.GetValue<string>() ?? "",
+                    po["control"]?.GetValue<string>() ?? "",
+                    TargetKey(po["target"])));
+            }
+        }
+        pins.Sort(StringComparer.Ordinal);
+        return $"g={(global ? 1 : 0)};u={string.Join(',', unbinds)};p={string.Join(',', pins)}";
     }
 
     // Sort mappings by a stable key so list order does not false-positive.
