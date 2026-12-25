@@ -107,5 +107,12 @@ public interface IProjectHistory
     /// another (Save As). No-op when <paramref name="fromBundle"/> has no history.</summary>
     void CopyTo(string fromBundle, string toBundle);
 
+    /// <summary>Opens <paramref name="versionId"/> as a new project: copies the source
+    /// history into an empty destination and checks that version out. Stages beside the
+    /// destination and publishes only on success (#1098), so a failed attempt leaves the
+    /// destination unused and the same path can be retried. Refuses a destination that
+    /// already has files (unrelated content stays protected).</summary>
+    void OpenVersionAsCopy(string fromBundle, string toBundle, string versionId);
+
     ProjectHistorySize Size(string bundleDir);
 }

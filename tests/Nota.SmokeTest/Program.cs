@@ -1222,6 +1222,17 @@ if (args.Length >= 1 && args[0] == "--rel-006")
     Console.WriteLine(failures == 0 ? "REL-006 PASSED" : $"REL-006 FAILED ({failures})");
     return failures == 0 ? 0 : 1;
 }
+// REL-014 / #1098 alone: history open-as-copy retry after a first-attempt failure.
+if (args.Length >= 1 && args[0] == "--rel-014")
+{
+    foreach (var (title, run) in Rel014HistoryCopyRetryTests.Sections())
+    {
+        Console.WriteLine($"-- {title} --");
+        foreach (var (ok, label) in run()) Check(ok, label);
+    }
+    Console.WriteLine(failures == 0 ? "REL-014 PASSED" : $"REL-014 FAILED ({failures})");
+    return failures == 0 ? 0 : 1;
+}
 // Device copy / duplicate audit + rack undo alone: `--device-copy`. Also part of the full run.
 if (args.Length >= 1 && args[0] == "--device-copy")
 {
@@ -17321,6 +17332,14 @@ foreach (var (title, run) in Rel005MidiLearnRecoveryTests.Sections())
 // --- project: controller override explicit unbind vs unset (REL-006 / #1101) ---
 Console.WriteLine("-- project: controller override history (REL-006) --");
 foreach (var (title, run) in Rel006ControllerOverrideHistoryTests.Sections())
+{
+    Console.WriteLine($"-- {title} --");
+    foreach (var (ok, label) in run()) Check(ok, label);
+}
+
+// --- project: history open-as-copy retry after failure (REL-014 / #1098) ---
+Console.WriteLine("-- project: history open-as-copy retry (REL-014) --");
+foreach (var (title, run) in Rel014HistoryCopyRetryTests.Sections())
 {
     Console.WriteLine($"-- {title} --");
     foreach (var (ok, label) in run()) Check(ok, label);
