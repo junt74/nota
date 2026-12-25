@@ -84,6 +84,9 @@ public sealed partial class ProjectHistory : IProjectHistory
     /// <summary>Test hook: after moving a candidate to staging, before verifying its ownership there.</summary>
     public Action<string>? TestAfterCopyRollbackFileParked { get; set; }
 
+    /// <summary>Test hook: immediately before persisting a copy rollback journal.</summary>
+    public Action<string>? TestBeforeWriteCopyRollbackJournal { get; set; }
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
@@ -239,17 +242,33 @@ public sealed partial class ProjectHistory : IProjectHistory
     {
         lock (Gate)
         {
-            if (SamePath(fromBundle, toBundle))
-                throw DestinationInUseException();
-
             // Stage inside an existing directory so no writes to its parent are needed.
             // A new destination can still be published with a single same-volume move.
             toBundle = Path.TrimEndingDirectorySeparator(Path.GetFullPath(toBundle));
-            RecoverFailedCopyRollbacks(toBundle);
+            if (SamePath(fromBundle, toBundle) || SameResolvedPath(fromBundle, toBundle))
+                throw DestinationInUseException();
+
+            var destinationSnap = CopyPathIdentity.InspectNoFollow(toBundle);
+            bool existing;
+            if (!destinationSnap.Exists)
+            {
+                existing = false;
+            }
+            else if (IsExistingDestinationDirectory(destinationSnap, toBundle))
+            {
+                existing = true;
+                RecoverFailedCopyRollbacks(toBundle);
+            }
+            else
+            {
+                // Reject regular files, broken symlinks, symlink loops, and links to
+                // non-directories before staging or writing anything.
+                throw DestinationInUseException();
+            }
+
             if (DestinationHasEntries(toBundle))
                 throw DestinationInUseException();
 
-            bool existing = Directory.Exists(toBundle);
             string container = existing ? toBundle : Path.GetDirectoryName(toBundle)
                 ?? throw DestinationInUseException();
             string stagingRoot = Path.Combine(container, OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
@@ -261,7 +280,7 @@ public sealed partial class ProjectHistory : IProjectHistory
 
             bool DestinationHasOtherEntries() =>
                 Directory.Exists(toBundle) && Directory.EnumerateFileSystemEntries(toBundle)
-                    .Any(entry => !string.Equals(entry, stagingRoot, StringComparison.Ordinal));
+                    .Any(entry => !string.Equals(entry, stagingRoot, PathStringComparison));
 
             bool retainStagingForRecovery = false;
             try
@@ -308,15 +327,42 @@ public sealed partial class ProjectHistory : IProjectHistory
         string stagingRoot, string staging, string destination, out bool retainStagingForRecovery)
     {
         retainStagingForRecovery = false;
+        string manifest = Path.Combine(staging, ProjectService.ManifestName);
+
+        // Persist recovery metadata before creating any directory or moving any file into the
+        // destination. If the journal cannot be written (e.g. full disk), abort without touching
+        // the destination; if publication and post-rollback journal update both fail later, this
+        // pre-publish journal remains intact on disk so a retry can still recover.
+        var plannedDirectories = new List<PublishedDirectoryRecord>();
+        var plannedFiles = new List<PublishedFileRecord>();
+        var stagedRecords = new Dictionary<string, PublishedFileRecord>(StringComparer.Ordinal);
+        CollectPlannedPublication(staging, destination);
+        if (File.Exists(manifest))
+        {
+            var manifestRecord = CaptureStagedFileRecord(destination, manifest, Path.Combine(destination, ProjectService.ManifestName));
+            stagedRecords[manifest] = manifestRecord;
+            plannedFiles.Add(manifestRecord);
+        }
+        WriteRollbackJournal(stagingRoot, new CopyRollbackJournal
+        {
+            Files = plannedFiles,
+            Directories = plannedDirectories,
+        });
+
         var directories = new List<PublishedDirectoryRecord>();
         var files = new List<PublishedFileRecord>();
-        string manifest = Path.Combine(staging, ProjectService.ManifestName);
         try
         {
             PublishDirectory(staging, destination);
             // Readers can open the bundle once the manifest is present.
             TestBeforeCopyManifestPublish?.Invoke(destination);
             PublishFile(manifest, Path.Combine(destination, ProjectService.ManifestName));
+            // Commit: remove the pre-publish journal so a completed copy can never be rolled
+            // back even if cleaning up the empty staging directory fails afterwards.
+            string journalPath = Path.Combine(stagingRoot, CopyRollbackFile);
+            ClearReadOnlyFileIfWindows(journalPath);
+            if (File.Exists(journalPath))
+                File.Delete(journalPath);
         }
         catch (Exception publicationError)
         {
@@ -345,7 +391,8 @@ public sealed partial class ProjectHistory : IProjectHistory
             if (unresolvedFiles.Count > 0 || unresolvedDirs.Count > 0)
             {
                 TryDeleteDir(staging);
-                // Keep parked files even if I/O errors prevent persisting the journal.
+                // Keep parked files and the pre-publish journal even if I/O errors prevent
+                // narrowing the journal to only unresolved items.
                 retainStagingForRecovery = true;
                 bool written = TryWriteRollbackJournal(stagingRoot, new CopyRollbackJournal
                 {
@@ -357,6 +404,28 @@ public sealed partial class ProjectHistory : IProjectHistory
                         publicationError);
             }
             throw;
+        }
+
+        void CollectPlannedPublication(string source, string target)
+        {
+            foreach (string directory in Directory.GetDirectories(source))
+            {
+                string child = Path.Combine(target, Path.GetFileName(directory));
+                plannedDirectories.Add(new PublishedDirectoryRecord
+                {
+                    RelativePath = NormalizeRelativePath(Path.GetRelativePath(destination, child)),
+                });
+                CollectPlannedPublication(directory, child);
+            }
+
+            foreach (string file in Directory.GetFiles(source))
+            {
+                if (string.Equals(file, manifest, StringComparison.Ordinal))
+                    continue;
+                var record = CaptureStagedFileRecord(destination, file, Path.Combine(target, Path.GetFileName(file)));
+                stagedRecords[file] = record;
+                plannedFiles.Add(record);
+            }
         }
 
         void PublishDirectory(string source, string target)
@@ -385,7 +454,9 @@ public sealed partial class ProjectHistory : IProjectHistory
 
         void PublishFile(string source, string target)
         {
-            var record = CaptureStagedFileRecord(destination, source, target);
+            var record = stagedRecords.TryGetValue(source, out var planned)
+                ? planned
+                : CaptureStagedFileRecord(destination, source, target);
             File.Move(source, target, overwrite: false);
             files.Add(record);
             FailIf(HistoryCopyFailPoint.DuringPublish);
@@ -702,6 +773,31 @@ public sealed partial class ProjectHistory : IProjectHistory
                          Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                          PathStringComparison);
 
+    private static bool SameResolvedPath(string a, string b)
+    {
+        string? ra = TryResolveFinalPath(a);
+        string? rb = TryResolveFinalPath(b);
+        return ra is not null && rb is not null && SamePath(ra, rb);
+    }
+
+    private static string? TryResolveFinalPath(string path)
+    {
+        try
+        {
+            var resolved = Directory.ResolveLinkTarget(path, returnFinalTarget: true)
+                           ?? File.ResolveLinkTarget(path, returnFinalTarget: true);
+            return resolved?.FullName ?? Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsExistingDestinationDirectory(in PathSnapshot snap, string destination)
+        => snap.Exists && ((snap.IsDirectory && !snap.IsReparsePoint)
+                           || (snap.IsReparsePoint && Directory.Exists(destination)));
+
     private static StringComparison PathStringComparison
         => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
@@ -796,13 +892,19 @@ public sealed partial class ProjectHistory : IProjectHistory
         };
     }
 
-    private static bool TryWriteRollbackJournal(string journalDir, CopyRollbackJournal journal)
+    private void WriteRollbackJournal(string journalDir, CopyRollbackJournal journal)
+    {
+        TestBeforeWriteCopyRollbackJournal?.Invoke(journalDir);
+        Directory.CreateDirectory(journalDir);
+        string json = JsonSerializer.Serialize(journal, JsonOpts);
+        BundleContent.WriteAtomic(Path.Combine(journalDir, CopyRollbackFile), tmp => File.WriteAllText(tmp, json));
+    }
+
+    private bool TryWriteRollbackJournal(string journalDir, CopyRollbackJournal journal)
     {
         try
         {
-            Directory.CreateDirectory(journalDir);
-            string json = JsonSerializer.Serialize(journal, JsonOpts);
-            BundleContent.WriteAtomic(Path.Combine(journalDir, CopyRollbackFile), tmp => File.WriteAllText(tmp, json));
+            WriteRollbackJournal(journalDir, journal);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -816,7 +918,7 @@ public sealed partial class ProjectHistory : IProjectHistory
         PathSnapshot rootSnap;
         try { rootSnap = CopyPathIdentity.InspectNoFollow(destination); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
-        if (!rootSnap.Exists || rootSnap.IsReparsePoint || !rootSnap.IsDirectory) return;
+        if (!IsExistingDestinationDirectory(rootSnap, destination)) return;
 
         string[] candidates;
         try { candidates = Directory.GetDirectories(destination, OpenCopyStagingPrefix + "*"); }
@@ -898,7 +1000,7 @@ public sealed partial class ProjectHistory : IProjectHistory
         }
     }
 
-    private static void DeleteRecoveredJournalDirectory(string journalDir, string journalPath)
+    private void DeleteRecoveredJournalDirectory(string journalDir, string journalPath)
     {
         if (Directory.EnumerateFileSystemEntries(journalDir, "rb-*").Any())
             throw new IOException($"Unresolved history copy files were preserved in '{journalDir}'.");
@@ -1038,8 +1140,8 @@ public sealed partial class ProjectHistory : IProjectHistory
         PublishedFileRecord record, string[] segments, string originalPath, out Exception? error)
     {
         string parked = Path.Combine(scratchDir, record.ParkedName!);
-        var ownership = InspectFileOwnership(parked, record, out error);
-        if (ownership == FileOwnership.Missing)
+        var ownership = TryDeleteOwnedParkedFile(parked, record, out error);
+        if (ownership is FileOwnership.Missing or FileOwnership.Owned)
         {
             record.ParkedName = null;
             return RollbackResult.Removed;
@@ -1049,16 +1151,8 @@ public sealed partial class ProjectHistory : IProjectHistory
 
         try
         {
-            if (ownership == FileOwnership.Owned)
-            {
-                ClearReadOnlyFileIfWindows(parked);
-                File.Delete(parked);
-                record.ParkedName = null;
-                return RollbackResult.Removed;
-            }
-
-            // Another writer replaced the file before it was parked. If it is no
-            // longer safe to restore the path, let recovery retry without losing it.
+            // Another writer replaced or modified the file. If it is no longer safe to
+            // restore the path, let recovery retry without losing it.
             if (CheckContainedParents(destination, segments, knownDirectories, out error) != ParentStatus.Ok)
             {
                 error ??= new IOException($"A history copy file could not be restored from '{parked}'.");
@@ -1073,6 +1167,15 @@ public sealed partial class ProjectHistory : IProjectHistory
             error = new IOException($"A history copy file could not be recovered from '{parked}'.", ex);
             return RollbackResult.Blocked;
         }
+    }
+
+    private static FileOwnership TryDeleteOwnedParkedFile(string parkedPath, PublishedFileRecord record, out Exception? error)
+    {
+        var initial = InspectFileOwnership(parkedPath, record, out error);
+        if (initial != FileOwnership.Owned)
+            return initial;
+
+        return CopyPathIdentity.TryVerifyAndDeleteOwned(parkedPath, record, out error);
     }
 
     private static FileOwnership InspectFileOwnership(string path, PublishedFileRecord record, out Exception? error)
@@ -1203,14 +1306,56 @@ public sealed partial class ProjectHistory : IProjectHistory
             return InspectFallback(path);
         }
 
-        // --- Linux: statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, ...) --------
+        public static FileOwnership TryVerifyAndDeleteOwned(string path, PublishedFileRecord record, out Exception? error)
+        {
+            error = null;
+            try
+            {
+                if (OperatingSystem.IsLinux()) return TryVerifyAndDeleteLinux(path, record, out error);
+                if (OperatingSystem.IsMacOS()) return TryVerifyAndDeleteMac(path, record, out error);
+                if (OperatingSystem.IsWindows()) return TryVerifyAndDeleteWindows(path, record, out error);
+                error = new IOException($"Cannot exclude concurrent writes before deleting '{path}' on this platform.");
+                return FileOwnership.Blocked;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return FileOwnership.Missing;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                error = ex;
+                return FileOwnership.Blocked;
+            }
+        }
+
+        private static bool VerifyStreamContent(SafeFileHandle handle, PublishedFileRecord record)
+        {
+            using var stream = new FileStream(handle, FileAccess.Read);
+            if (stream.Length != record.Length)
+                return false;
+            string sha = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+            return string.Equals(sha, record.Sha256, StringComparison.Ordinal);
+        }
+
+        // --- Linux: statx + open(O_NOFOLLOW) + fcntl(F_SETLEASE, F_RDLCK) --
 
         private const int AtFdCwd = -100;
         private const int AtSymlinkNoFollow = 0x100;
+        private const int AtEmptyPath = 0x1000;
         private const uint StatxType = 0x0001u;
         private const uint StatxMtime = 0x0040u;
         private const uint StatxIno = 0x0100u;
         private const uint StatxSize = 0x0200u;
+        private const int LinuxORdOnly = 0;
+        private const int LinuxOCloExec = 0x80000;
+        private const int LinuxFSetLease = 1024;
+        private const int LinuxFRdLck = 0;
+        private const int LinuxFUnlck = 2;
+
+        private static int LinuxONoFollow
+            => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm
+                ? 0x10000
+                : 0x20000;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct LinuxStatxTimestamp
@@ -1252,16 +1397,17 @@ public sealed partial class ProjectHistory : IProjectHistory
         [LibraryImport("libc", EntryPoint = "statx", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         private static partial int LinuxStatxCall(int dirfd, string pathname, int flags, uint mask, out LinuxStatx buf);
 
-        private static PathSnapshot InspectLinux(string path)
+        [LibraryImport("libc", EntryPoint = "open", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        private static partial int LinuxOpen(string pathname, int flags);
+
+        [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
+        private static partial int LinuxClose(int fd);
+
+        [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+        private static partial int LinuxFcntlInt(int fd, int cmd, int arg);
+
+        private static PathSnapshot SnapshotFromLinuxStatx(in LinuxStatx stx)
         {
-            const uint want = StatxType | StatxIno | StatxSize | StatxMtime;
-            if (LinuxStatxCall(AtFdCwd, path, AtSymlinkNoFollow, want, out var stx) != 0)
-            {
-                int errno = Marshal.GetLastPInvokeError();
-                if (errno is 2 or 20) return PathSnapshot.NotFound; // ENOENT, ENOTDIR
-                if (errno is 1 or 13) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (errno {errno}).");
-                throw new IOException($"Failed inspecting '{path}' (errno {errno}).");
-            }
             ushort kind = (ushort)(stx.Mode & 0xF000);
             bool isLink = kind == 0xA000;
             bool isDir = kind == 0x4000;
@@ -1272,7 +1418,82 @@ public sealed partial class ProjectHistory : IProjectHistory
             return new PathSnapshot(true, isReg, isDir, isLink, id, (long)stx.Size, mtime);
         }
 
-        // --- macOS: getattrlist(..., FSOPT_NOFOLLOW) -----------------------
+        private static PathSnapshot InspectLinux(string path)
+        {
+            const uint want = StatxType | StatxIno | StatxSize | StatxMtime;
+            if (LinuxStatxCall(AtFdCwd, path, AtSymlinkNoFollow, want, out var stx) != 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno is 2 or 20) return PathSnapshot.NotFound; // ENOENT, ENOTDIR
+                if (errno is 1 or 13) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (errno {errno}).");
+                throw new IOException($"Failed inspecting '{path}' (errno {errno}).");
+            }
+            return SnapshotFromLinuxStatx(stx);
+        }
+
+        private static FileOwnership TryVerifyAndDeleteLinux(string path, PublishedFileRecord record, out Exception? error)
+        {
+            error = null;
+            int fd = LinuxOpen(path, LinuxORdOnly | LinuxONoFollow | LinuxOCloExec);
+            if (fd < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno is 2 or 20) return FileOwnership.Missing; // ENOENT, ENOTDIR
+                if (errno == 40) return FileOwnership.Foreign; // ELOOP (symlink)
+                error = new IOException($"Failed opening '{path}' for verified delete (errno {errno}).");
+                return FileOwnership.Blocked;
+            }
+
+            bool leaseHeld = false;
+            try
+            {
+                // F_SETLEASE(F_RDLCK) succeeds only when no process holds a write fd on this inode,
+                // and blocks new write opens while the lease is held.
+                if (LinuxFcntlInt(fd, LinuxFSetLease, LinuxFRdLck) != 0)
+                {
+                    int errno = Marshal.GetLastPInvokeError();
+                    error = new IOException($"Cannot exclude concurrent writes before deleting '{path}' (errno {errno}).");
+                    return FileOwnership.Blocked;
+                }
+                leaseHeld = true;
+
+                const uint want = StatxType | StatxIno | StatxSize | StatxMtime;
+                if (LinuxStatxCall(fd, "", AtEmptyPath, want, out var beforeStx) != 0)
+                {
+                    int errno = Marshal.GetLastPInvokeError();
+                    error = new IOException($"Failed inspecting open descriptor for '{path}' (errno {errno}).");
+                    return FileOwnership.Blocked;
+                }
+                if (!MatchesFileMetadata(SnapshotFromLinuxStatx(beforeStx), record))
+                    return FileOwnership.Foreign;
+
+                using (var nonOwning = new SafeFileHandle((nint)fd, ownsHandle: false))
+                {
+                    if (!VerifyStreamContent(nonOwning, record))
+                        return FileOwnership.Foreign;
+                }
+
+                if (LinuxStatxCall(fd, "", AtEmptyPath, want, out var afterStx) != 0)
+                {
+                    int errno = Marshal.GetLastPInvokeError();
+                    error = new IOException($"Failed re-inspecting open descriptor for '{path}' (errno {errno}).");
+                    return FileOwnership.Blocked;
+                }
+                if (!MatchesFileMetadata(SnapshotFromLinuxStatx(afterStx), record))
+                    return FileOwnership.Foreign;
+
+                File.Delete(path);
+                return FileOwnership.Owned;
+            }
+            finally
+            {
+                if (leaseHeld)
+                    _ = LinuxFcntlInt(fd, LinuxFSetLease, LinuxFUnlck);
+                _ = LinuxClose(fd);
+            }
+        }
+
+        // --- macOS: getattrlist(..., FSOPT_NOFOLLOW) + proc_pidfdinfo ------
 
         private const string MacSystemLibrary = "/usr/lib/libSystem.B.dylib";
         private const ushort AttrBitMapCount = 5;
@@ -1280,6 +1501,14 @@ public sealed partial class ProjectHistory : IProjectHistory
         private const uint AttrCmnObjType = 0x00000008u;
         private const uint AttrCmnFileId = 0x02000000u;
         private const uint FsOptNoFollow = 0x00000001u;
+        private const int MacORdOnly = 0;
+        private const int MacONoFollow = 0x0100;
+        private const int MacOCloExec = 0x01000000;
+        private const uint MacProcUidOnly = 4u;
+        private const int MacProcPidListFds = 1;
+        private const int MacProcPidFdVnodeInfo = 1;
+        private const uint MacProxFdTypeVnode = 1u;
+        private const uint MacFWrite = 0x0002u;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MacAttrList
@@ -1302,8 +1531,90 @@ public sealed partial class ProjectHistory : IProjectHistory
             public ulong FileId;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MacProcFdInfo
+        {
+            public int ProcFd;
+            public uint ProcFdType;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MacProcFileInfo
+        {
+            public uint FiOpenFlags;
+            public uint FiStatus;
+            public long FiOffset;
+            public int FiType;
+            public uint FiGuardFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MacVinfoStat
+        {
+            public uint VstDev;
+            public ushort VstMode;
+            public ushort VstNlink;
+            public ulong VstIno;
+            public uint VstUid;
+            public uint VstGid;
+            public long VstAtime;
+            public long VstAtimeNsec;
+            public long VstMtime;
+            public long VstMtimeNsec;
+            public long VstCtime;
+            public long VstCtimeNsec;
+            public long VstBirthTime;
+            public long VstBirthTimeNsec;
+            public long VstSize;
+            public long VstBlocks;
+            public int VstBlkSize;
+            public uint VstFlags;
+            public uint VstGen;
+            public uint VstRdev;
+            public long VstQSpare0;
+            public long VstQSpare1;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MacVnodeInfo
+        {
+            public MacVinfoStat ViStat;
+            public int ViType;
+            public int ViPad;
+            public int ViFsid0;
+            public int ViFsid1;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MacVnodeFdInfo
+        {
+            public MacProcFileInfo Pfi;
+            public MacVnodeInfo Pvi;
+        }
+
         [LibraryImport(MacSystemLibrary, EntryPoint = "getattrlist", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         private static partial int MacGetAttrList(string path, ref MacAttrList attrList, out MacAttrBuf attrBuf, nuint attrBufSize, uint options);
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "fgetattrlist", SetLastError = true)]
+        private static partial int MacFGetAttrList(int fd, ref MacAttrList attrList, out MacAttrBuf attrBuf, nuint attrBufSize, uint options);
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "open", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        private static partial int MacOpen(string path, int flags);
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "close", SetLastError = true)]
+        private static partial int MacClose(int fd);
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "geteuid")]
+        private static partial uint MacGetEuid();
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "proc_listpids", SetLastError = true)]
+        private static partial int MacProcListPids(uint type, uint typeinfo, int* buffer, int buffersize);
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "proc_pidinfo", SetLastError = true)]
+        private static partial int MacProcPidInfo(int pid, int flavor, ulong arg, void* buffer, int buffersize);
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "proc_pidfdinfo", SetLastError = true)]
+        private static partial int MacProcPidFdInfo(int pid, int fd, int flavor, out MacVnodeFdInfo buffer, int buffersize);
 
         private static PathSnapshot InspectMac(string path)
         {
@@ -1335,11 +1646,119 @@ public sealed partial class ProjectHistory : IProjectHistory
             return new PathSnapshot(true, isReg, isDir, isLink, id, length, mtime);
         }
 
+        private static bool MacHasOpenWriteDescriptor(uint dev, ulong ino)
+        {
+            uint uid = MacGetEuid();
+            int pidBytes = MacProcListPids(MacProcUidOnly, uid, null, 0);
+            if (pidBytes <= 0)
+                return true; // fail closed when process enumeration is unavailable
+
+            int[] pids = new int[(pidBytes / sizeof(int)) + 32];
+            fixed (int* pidPtr = pids)
+            {
+                int actualBytes = MacProcListPids(MacProcUidOnly, uid, pidPtr, pids.Length * sizeof(int));
+                if (actualBytes <= 0)
+                    return true;
+                int pidCount = actualBytes / sizeof(int);
+                for (int i = 0; i < pidCount; i++)
+                {
+                    int pid = pids[i];
+                    if (pid <= 0) continue;
+                    int fdBytes = MacProcPidInfo(pid, MacProcPidListFds, 0, null, 0);
+                    if (fdBytes <= 0) continue;
+
+                    var fds = new MacProcFdInfo[(fdBytes / sizeof(MacProcFdInfo)) + 16];
+                    fixed (MacProcFdInfo* fdPtr = fds)
+                    {
+                        int actualFdBytes = MacProcPidInfo(pid, MacProcPidListFds, 0, fdPtr, fds.Length * sizeof(MacProcFdInfo));
+                        if (actualFdBytes <= 0) continue;
+                        int fdCount = actualFdBytes / sizeof(MacProcFdInfo);
+                        for (int j = 0; j < fdCount; j++)
+                        {
+                            if (fds[j].ProcFdType != MacProxFdTypeVnode) continue;
+                            int res = MacProcPidFdInfo(pid, fds[j].ProcFd, MacProcPidFdVnodeInfo, out var info, sizeof(MacVnodeFdInfo));
+                            if (res != sizeof(MacVnodeFdInfo)) continue;
+                            if ((info.Pfi.FiOpenFlags & MacFWrite) != 0
+                                && info.Pvi.ViStat.VstDev == dev
+                                && info.Pvi.ViStat.VstIno == ino)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static FileOwnership TryVerifyAndDeleteMac(string path, PublishedFileRecord record, out Exception? error)
+        {
+            error = null;
+            int fd = MacOpen(path, MacORdOnly | MacONoFollow | MacOCloExec);
+            if (fd < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno is 2 or 20) return FileOwnership.Missing;
+                if (errno == 62) return FileOwnership.Foreign; // ELOOP
+                error = new IOException($"Failed opening '{path}' for verified delete (errno {errno}).");
+                return FileOwnership.Blocked;
+            }
+
+            try
+            {
+                var list = new MacAttrList
+                {
+                    BitmapCount = AttrBitMapCount,
+                    CommonAttr = AttrCmnDevId | AttrCmnObjType | AttrCmnFileId,
+                };
+                if (MacFGetAttrList(fd, ref list, out var buf, (nuint)sizeof(MacAttrBuf), 0) != 0)
+                {
+                    int errno = Marshal.GetLastPInvokeError();
+                    error = new IOException($"Failed inspecting open descriptor for '{path}' (errno {errno}).");
+                    return FileOwnership.Blocked;
+                }
+                if (buf.ObjType != 1 || buf.FileId == 0)
+                    return FileOwnership.Foreign;
+
+                var id = new FsObjectId((uint)buf.DevId, 0, buf.FileId);
+                if (record.Identity != id)
+                    return FileOwnership.Foreign;
+
+                using (var nonOwning = new SafeFileHandle((nint)fd, ownsHandle: false))
+                {
+                    if (File.GetLastWriteTimeUtc(nonOwning).Ticks != record.LastWriteStamp)
+                        return FileOwnership.Foreign;
+                    if (!VerifyStreamContent(nonOwning, record))
+                        return FileOwnership.Foreign;
+                    if (MacHasOpenWriteDescriptor((uint)buf.DevId, buf.FileId))
+                    {
+                        error = new IOException($"Cannot exclude concurrent writes before deleting '{path}'.");
+                        return FileOwnership.Blocked;
+                    }
+                    if (File.GetLastWriteTimeUtc(nonOwning).Ticks != record.LastWriteStamp)
+                        return FileOwnership.Foreign;
+                    using var verifyLen = new FileStream(nonOwning, FileAccess.Read);
+                    if (verifyLen.Length != record.Length)
+                        return FileOwnership.Foreign;
+                }
+
+                File.Delete(path);
+                return FileOwnership.Owned;
+            }
+            finally
+            {
+                _ = MacClose(fd);
+            }
+        }
+
         // --- Windows: CreateFileW(0, ..., BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
 
+        private const uint WinGenericRead = 0x80000000u;
+        private const uint WinShareReadDelete = 0x00000001u | 0x00000004u;
         private const uint WinShareAll = 0x00000001u | 0x00000002u | 0x00000004u;
         private const uint WinOpenExisting = 3u;
-        private const uint WinFlagBackupAndReparse = 0x02000000u | 0x00200000u;
+        private const uint WinFlagOpenReparsePoint = 0x00200000u;
+        private const uint WinFlagBackupAndReparse = 0x02000000u | WinFlagOpenReparsePoint;
         private const uint WinAttrDirectory = 0x00000010u;
         private const uint WinAttrReparsePoint = 0x00000400u;
         private const int WinFileIdInfoClass = 18;
@@ -1384,16 +1803,8 @@ public sealed partial class ProjectHistory : IProjectHistory
         private static partial bool WinGetFileInfoEx(
             SafeFileHandle hFile, int fileInformationClass, out WinFileIdInfo lpFileInformation, uint dwBufferSize);
 
-        private static PathSnapshot InspectWindows(string path)
+        private static PathSnapshot InspectWindowsHandle(SafeFileHandle handle, string path)
         {
-            using var handle = WinCreateFile(path, 0, WinShareAll, nint.Zero, WinOpenExisting, WinFlagBackupAndReparse, nint.Zero);
-            if (handle.IsInvalid)
-            {
-                int err = Marshal.GetLastPInvokeError();
-                if (err is 2 or 3) return PathSnapshot.NotFound; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
-                if (err == 5) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (Win32 {err}).");
-                throw new IOException($"Failed inspecting '{path}' (Win32 {err}).");
-            }
             if (!WinGetFileInfo(handle, out var info))
             {
                 int err = Marshal.GetLastPInvokeError();
@@ -1417,6 +1828,57 @@ public sealed partial class ProjectHistory : IProjectHistory
                 if (idx != 0) id = new FsObjectId(info.VolumeSerialNumber, 0, idx);
             }
             return new PathSnapshot(true, isReg, isDir, isReparse, id, size, mtime);
+        }
+
+        private static PathSnapshot InspectWindows(string path)
+        {
+            using var handle = WinCreateFile(path, 0, WinShareAll, nint.Zero, WinOpenExisting, WinFlagBackupAndReparse, nint.Zero);
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err is 2 or 3) return PathSnapshot.NotFound; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                if (err == 5) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (Win32 {err}).");
+                throw new IOException($"Failed inspecting '{path}' (Win32 {err}).");
+            }
+            return InspectWindowsHandle(handle, path);
+        }
+
+        private static FileOwnership TryVerifyAndDeleteWindows(string path, PublishedFileRecord record, out Exception? error)
+        {
+            error = null;
+            // Opening without FILE_SHARE_WRITE fails with ERROR_SHARING_VIOLATION if any handle
+            // already has write access, and blocks new write opens until this handle is closed.
+            using var handle = WinCreateFile(
+                path, WinGenericRead, WinShareReadDelete, nint.Zero, WinOpenExisting, WinFlagOpenReparsePoint, nint.Zero);
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err is 2 or 3) return FileOwnership.Missing;
+                error = new IOException($"Cannot exclude concurrent writes before deleting '{path}' (Win32 {err}).");
+                return FileOwnership.Blocked;
+            }
+
+            var snap = InspectWindowsHandle(handle, path);
+            if (!MatchesFileMetadata(snap, record))
+                return FileOwnership.Foreign;
+
+            bool addedRef = false;
+            try
+            {
+                handle.DangerousAddRef(ref addedRef);
+                using var nonOwning = new SafeFileHandle(handle.DangerousGetHandle(), ownsHandle: false);
+                if (!VerifyStreamContent(nonOwning, record))
+                    return FileOwnership.Foreign;
+            }
+            finally
+            {
+                if (addedRef)
+                    handle.DangerousRelease();
+            }
+
+            ClearReadOnlyFileIfWindows(path);
+            File.Delete(path);
+            return FileOwnership.Owned;
         }
 
         private static PathSnapshot InspectFallback(string path)

@@ -565,6 +565,185 @@ internal static class Rel014HistoryCopyRetryTests
                     "existing destination: no staging leftover inside the published bundle");
             }
 
+            // ---- Journal write failure: pre-publish failure aborts cleanly; post-rollback failure still recovers ----
+            string journalPreFail = Path.Combine(root, "JournalPreFail.nota");
+            Directory.CreateDirectory(journalPreFail);
+            history.TestBeforeWriteCopyRollbackJournal = _ => throw new IOException("simulated ENOSPC writing pre-publish journal");
+            bool preJournalFailed = false;
+            try { history.OpenVersionAsCopy(src, journalPreFail, versionA!); }
+            catch (IOException) { preJournalFailed = true; }
+            finally { history.TestBeforeWriteCopyRollbackJournal = null; }
+            yield return (preJournalFailed && !HasEntries(journalPreFail) && !LeftoverStaging(journalPreFail),
+                "journal write failure before publish: aborts without touching destination or leaving staging");
+
+            history.OpenVersionAsCopy(src, journalPreFail, versionA!);
+            yield return (history.Read(journalPreFail).Head == versionA
+                && File.Exists(Path.Combine(journalPreFail, uniqueSampleRel))
+                && !LeftoverStaging(journalPreFail),
+                "journal write failure before publish: retry at same destination succeeds once cause is resolved");
+
+            string journalPostFail = Path.Combine(root, "JournalPostFail.nota");
+            Directory.CreateDirectory(journalPostFail);
+            string journalPostFailSample = Path.GetFullPath(Path.Combine(journalPostFail, uniqueSampleRel));
+            int journalWriteCount = 0;
+            history.TestBeforeWriteCopyRollbackJournal = _ =>
+            {
+                if (++journalWriteCount >= 2)
+                    throw new IOException("simulated ENOSPC updating rollback journal");
+            };
+            history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure");
+            history.TestBeforeCopyRollbackFile = path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), journalPostFailSample, pathComparison))
+                    throw new IOException("simulated rollback lock");
+            };
+            bool postJournalFailed = false;
+            try { history.OpenVersionAsCopy(src, journalPostFail, versionA!); }
+            catch (IOException) { postJournalFailed = true; }
+            finally
+            {
+                history.TestBeforeWriteCopyRollbackJournal = null;
+                history.TestBeforeCopyManifestPublish = null;
+                history.TestBeforeCopyRollbackFile = null;
+            }
+            yield return (postJournalFailed && journalWriteCount == 2 && File.Exists(journalPostFailSample),
+                "journal write failure after rollback: keeps pre-publish journal and blocked payload");
+
+            var postJournalRecovery = new ProjectHistory("0.0.0-rel014");
+            postJournalRecovery.OpenVersionAsCopy(src, journalPostFail, versionA!);
+            yield return (postJournalRecovery.Read(journalPostFail).Head == versionA
+                && File.Exists(journalPostFailSample)
+                && !LeftoverStaging(journalPostFail),
+                "journal write failure after rollback: retry recovers using pre-publish journal and succeeds");
+
+            // ---- Symlink destination: aligned publish & recovery; unusable links rejected before writing ----
+            string symlinkTarget = Path.Combine(root, "SymlinkTarget.nota");
+            string symlinkDest = Path.Combine(root, "SymlinkDest.nota");
+            Directory.CreateDirectory(symlinkTarget);
+            bool symlinksSupported = false;
+            try
+            {
+                Directory.CreateSymbolicLink(symlinkDest, symlinkTarget);
+                symlinksSupported = true;
+            }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && (ex is UnauthorizedAccessException or IOException))
+            {
+                // Windows without Developer Mode or SeCreateSymbolicLinkPrivilege.
+            }
+
+            if (symlinksSupported)
+            {
+                string symlinkBlockedSample = Path.GetFullPath(Path.Combine(symlinkDest, uniqueSampleRel));
+                history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure via symlink");
+                history.TestBeforeCopyRollbackFile = path =>
+                {
+                    if (string.Equals(Path.GetFullPath(path), symlinkBlockedSample, pathComparison))
+                        throw new IOException("simulated rollback lock via symlink");
+                };
+                bool symlinkBlockedFailed = false;
+                try { history.OpenVersionAsCopy(src, symlinkDest, versionA!); }
+                catch (IOException) { symlinkBlockedFailed = true; }
+                finally
+                {
+                    history.TestBeforeCopyManifestPublish = null;
+                    history.TestBeforeCopyRollbackFile = null;
+                }
+                yield return (symlinkBlockedFailed && File.Exists(symlinkBlockedSample),
+                    "symlink destination: failed rollback preserves recovery state through directory symlink");
+
+                var symlinkRecovery = new ProjectHistory("0.0.0-rel014");
+                symlinkRecovery.OpenVersionAsCopy(src, symlinkDest, versionA!);
+                yield return (symlinkRecovery.Read(symlinkDest).Head == versionA
+                    && File.Exists(symlinkBlockedSample)
+                    && !LeftoverStaging(symlinkDest)
+                    && new DirectoryInfo(symlinkDest).LinkTarget is not null,
+                    "symlink destination: retry recovers failed rollback and succeeds via the same symlink");
+
+                string brokenLink = Path.Combine(root, "BrokenLink.nota");
+                Directory.CreateSymbolicLink(brokenLink, Path.Combine(root, "MissingTarget.nota"));
+                bool brokenRejected = false;
+                try { history.OpenVersionAsCopy(src, brokenLink, versionA!); }
+                catch (ProjectHistoryException ex) when (ex.DestinationInUse) { brokenRejected = true; }
+                yield return (brokenRejected && !LeftoverStaging(root),
+                    "broken symlink destination: rejected before staging or writing");
+
+                string fileTarget = Path.Combine(root, "LinkFileTarget.txt");
+                File.WriteAllText(fileTarget, "keep target file");
+                string fileLink = Path.Combine(root, "FileLink.nota");
+                File.CreateSymbolicLink(fileLink, fileTarget);
+                bool fileLinkRejected = false;
+                try { history.OpenVersionAsCopy(src, fileLink, versionA!); }
+                catch (ProjectHistoryException ex) when (ex.DestinationInUse) { fileLinkRejected = true; }
+                yield return (fileLinkRejected && File.ReadAllText(fileTarget) == "keep target file" && !LeftoverStaging(root),
+                    "file symlink destination: rejected before staging or writing");
+            }
+
+            // ---- Open write handle writing after final check: parked file is preserved, not deleted ----
+            string openHandleDst = Path.Combine(root, "OpenHandleWrite.nota");
+            Directory.CreateDirectory(openHandleDst);
+            string openHandleSample = Path.GetFullPath(Path.Combine(openHandleDst, uniqueSampleRel));
+            FileStream? openWriter = null;
+            history.TestBeforeCopyManifestPublish = _ =>
+            {
+                openWriter = new FileStream(openHandleSample, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                throw new IOException("simulated publish failure with open write handle");
+            };
+            bool openHandleFailed = false;
+            try { history.OpenVersionAsCopy(src, openHandleDst, versionA!); }
+            catch (IOException) { openHandleFailed = true; }
+            finally { history.TestBeforeCopyManifestPublish = null; }
+
+            string? parkedOpenHandleFile = Directory.EnumerateDirectories(openHandleDst, ProjectHistory.OpenCopyStagingPrefix + "*")
+                .SelectMany(directory => Directory.EnumerateFiles(directory, "rb-*")).SingleOrDefault();
+            if (openWriter is not null)
+            {
+                byte[] latePayload = Encoding.UTF8.GetBytes("written through open handle after final check");
+                openWriter.Seek(0, SeekOrigin.Begin);
+                openWriter.SetLength(latePayload.Length);
+                openWriter.Write(latePayload);
+                openWriter.Flush(flushToDisk: true);
+                openWriter.Dispose();
+                openWriter = null;
+            }
+            yield return (openHandleFailed && parkedOpenHandleFile is not null && File.Exists(parkedOpenHandleFile)
+                && File.ReadAllText(parkedOpenHandleFile) == "written through open handle after final check",
+                "open write handle: parked file is kept instead of deleted so a post-check write is not lost");
+
+            var openHandleRecovery = new ProjectHistory("0.0.0-rel014");
+            bool openHandleRestored = false;
+            try { openHandleRecovery.OpenVersionAsCopy(src, openHandleDst, versionA!); }
+            catch (ProjectHistoryException ex) when (ex.DestinationInUse) { openHandleRestored = true; }
+            yield return (openHandleRestored && File.Exists(openHandleSample)
+                && File.ReadAllText(openHandleSample) == "written through open handle after final check"
+                && !LeftoverStaging(openHandleDst),
+                "open write handle: recovery restores the post-check write to its original path");
+
+            // Closing an open write handle without modifying the file lets the next retry delete and succeed.
+            string openHandleCleanDst = Path.Combine(root, "OpenHandleClean.nota");
+            Directory.CreateDirectory(openHandleCleanDst);
+            string openHandleCleanSample = Path.GetFullPath(Path.Combine(openHandleCleanDst, uniqueSampleRel));
+            FileStream? openUnmodifiedWriter = null;
+            history.TestBeforeCopyManifestPublish = _ =>
+            {
+                openUnmodifiedWriter = new FileStream(openHandleCleanSample, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                throw new IOException("simulated publish failure with unmodified open write handle");
+            };
+            bool openHandleCleanFailed = false;
+            try { history.OpenVersionAsCopy(src, openHandleCleanDst, versionA!); }
+            catch (IOException) { openHandleCleanFailed = true; }
+            finally
+            {
+                history.TestBeforeCopyManifestPublish = null;
+                openUnmodifiedWriter?.Dispose();
+                openUnmodifiedWriter = null;
+            }
+            var openHandleCleanRecovery = new ProjectHistory("0.0.0-rel014");
+            openHandleCleanRecovery.OpenVersionAsCopy(src, openHandleCleanDst, versionA!);
+            yield return (openHandleCleanFailed && openHandleCleanRecovery.Read(openHandleCleanDst).Head == versionA
+                && File.Exists(openHandleCleanSample)
+                && !LeftoverStaging(openHandleCleanDst),
+                "open write handle: closing an unmodified handle lets retry recover and succeed");
+
             // ---- Opening B (no unique WAV dependency) still works ----
             string justB = Path.Combine(root, "JustB.nota");
             history.OpenVersionAsCopy(src, justB, versionB!);
