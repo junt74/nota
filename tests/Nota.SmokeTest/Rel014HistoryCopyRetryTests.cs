@@ -7,6 +7,7 @@
 // Failures are injected via a moved sample (issue repro) and HistoryCopyFailPoint
 // barriers (I/O-style abort mid-copy). Runnable alone: `--rel-014`.
 
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
 using Nota.Application;
@@ -191,7 +192,7 @@ internal static class Rel014HistoryCopyRetryTests
             yield return (raceFailed, "TOCTOU plant: first attempt still fails");
             yield return (File.Exists(racer) && File.ReadAllText(racer) == "keep",
                 "TOCTOU plant: concurrent destination file survives failed-attempt cleanup");
-            yield return (!LeftoverStaging(root), "TOCTOU plant: staging cleaned");
+            yield return (!LeftoverStaging(raceDst), "TOCTOU plant: staging cleaned");
             yield return (FingerprintHistory(src) == fpBefore,
                 "TOCTOU plant: source history fingerprint unchanged");
 
@@ -205,34 +206,109 @@ internal static class Rel014HistoryCopyRetryTests
             catch (ProjectHistoryException) { pubRefused = true; }
             history.TestAfterEmptyDestinationCheck = null;
             yield return (pubRefused && File.Exists(pubRacer) && File.ReadAllText(pubRacer) == "keep",
-                "publish race: destination file that appeared before Move is kept");
-            yield return (!LeftoverStaging(root), "publish race: staging cleaned after refused publish");
+                "publish race: destination file that appeared before publication is kept");
+            yield return (!LeftoverStaging(pubRace), "publish race: staging cleaned after refused publish");
+
+            string manifestRace = Path.Combine(root, "ManifestRace.nota");
+            Directory.CreateDirectory(manifestRace);
+            string concurrentManifest = Path.Combine(manifestRace, ProjectService.ManifestName);
+            history.TestBeforeCopyManifestPublish = _ => File.WriteAllText(concurrentManifest, "concurrent content");
+            bool conflictFailed = false;
+            try { history.OpenVersionAsCopy(src, manifestRace, versionA!); }
+            catch (IOException) { conflictFailed = true; }
+            finally { history.TestBeforeCopyManifestPublish = null; }
+            yield return (conflictFailed && File.Exists(concurrentManifest)
+                && File.ReadAllText(concurrentManifest) == "concurrent content"
+                && Directory.GetFileSystemEntries(manifestRace).Length == 1,
+                "publish rollback: a concurrent manifest is kept and the staged payload is removed");
+
+            // Abort after a file was published and verify that the original directory
+            // remains usable at the same path, with its access controls intact.
+            string existing = Path.Combine(root, "Existing.nota");
+            var existingInfo = Directory.CreateDirectory(existing);
+            const UnixFileMode ownerOnly =
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            byte[]? originalAcl = null;
+            if (OperatingSystem.IsWindows())
+            {
+                var acl = existingInfo.GetAccessControl(AccessControlSections.Access);
+                acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: true);
+                existingInfo.SetAccessControl(acl);
+                originalAcl = ReadAcl(existingInfo);
+            }
+            else
+            {
+                File.SetUnixFileMode(existing, ownerOnly);
+            }
+
+            // macOS and Windows expose a mutable directory birth time. A replacement
+            // directory would have a different birth time even if its mode matched.
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows())
+                Directory.SetCreationTimeUtc(existing, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            DateTime originalCreation = Directory.GetCreationTimeUtc(existing);
+
+            history.TestFailPoint = HistoryCopyFailPoint.DuringPublish;
+            bool publishFailed = false;
+            try { history.OpenVersionAsCopy(src, existing, versionA!); }
+            catch (IOException) { publishFailed = true; }
+            finally { history.TestFailPoint = HistoryCopyFailPoint.None; }
+            yield return (publishFailed && Directory.Exists(existing) && !HasEntries(existing),
+                "existing destination: mid-publication failure rolls back the copy and leaves the directory empty");
+            yield return (HasOriginalAccess(),
+                "existing destination: access controls survive failed publication");
+
+            history.OpenVersionAsCopy(src, existing, versionA!);
+            yield return (history.Read(existing).Head == versionA && File.Exists(Path.Combine(existing, uniqueSampleRel)),
+                "existing destination: same-name retry after partial publication keeps full copy and sample");
+            yield return (HasOriginalAccess(),
+                "existing destination: access controls survive successful publication");
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsWindows())
+                yield return (Directory.GetCreationTimeUtc(existing) == originalCreation,
+                    "existing destination: the original directory remains in place after retry");
+
+            bool HasOriginalAccess() => OperatingSystem.IsWindows()
+                ? originalAcl!.SequenceEqual(ReadAcl(existingInfo))
+                : File.GetUnixFileMode(existing) == ownerOnly;
 
             if (!OperatingSystem.IsWindows())
             {
-                const UnixFileMode ownerOnly =
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-                foreach (var mode in new[] { ownerOnly, ownerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupExecute })
+                string shared = Path.Combine(root, "Shared.nota");
+                const UnixFileMode sharedMode = ownerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+                Directory.CreateDirectory(shared);
+                File.SetUnixFileMode(shared, sharedMode);
+                bool stagingWasPrivate = false;
+                history.TestAfterEmptyDestinationCheck = destination =>
                 {
-                    string restricted = Path.Combine(root, $"Restricted-{(int)mode}.nota");
-                    Directory.CreateDirectory(restricted);
-                    File.SetUnixFileMode(restricted, mode);
-                    bool stagingWasPrivate = false;
-                    history.TestAfterEmptyDestinationCheck = _ =>
-                    {
-                        string staging = Directory.GetDirectories(root, ProjectHistory.OpenCopyStagingPrefix + "*").Single();
-                        stagingWasPrivate = !OperatingSystem.IsWindows()
-                            && File.GetUnixFileMode(staging) == ownerOnly;
-                    };
-                    try { history.OpenVersionAsCopy(src, restricted, versionA!); }
-                    finally { history.TestAfterEmptyDestinationCheck = null; }
+                    string staging = Directory.GetDirectories(destination, ProjectHistory.OpenCopyStagingPrefix + "*").Single();
+                    stagingWasPrivate = !OperatingSystem.IsWindows() && File.GetUnixFileMode(staging) == ownerOnly;
+                };
+                try { history.OpenVersionAsCopy(src, shared, versionA!); }
+                finally { history.TestAfterEmptyDestinationCheck = null; }
 
-                    yield return (stagingWasPrivate, $"Unix mode {mode}: staged content is protected before publication");
-                    yield return (File.GetUnixFileMode(restricted) == mode
-                        && File.Exists(Path.Combine(restricted, uniqueSampleRel)),
-                        $"Unix mode {mode}: published copy preserves the existing destination mode and sample");
-                    yield return (!LeftoverStaging(root), $"Unix mode {mode}: successful publish removes the staging directory");
+                yield return (stagingWasPrivate && File.GetUnixFileMode(shared) == sharedMode,
+                    "shared destination: private staging and original group access bits are retained");
+            }
+
+            if (!OperatingSystem.IsWindows() && Environment.UserName != "root")
+            {
+                string readOnlyParent = Path.Combine(root, "ReadOnlyParent");
+                string writableDestination = Path.Combine(readOnlyParent, "Writable.nota");
+                Directory.CreateDirectory(writableDestination);
+                var parentMode = File.GetUnixFileMode(readOnlyParent);
+                File.SetUnixFileMode(readOnlyParent, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                bool copiedUnderReadOnlyParent = false;
+                try
+                {
+                    history.OpenVersionAsCopy(src, writableDestination, versionA!);
+                    copiedUnderReadOnlyParent = File.Exists(Path.Combine(writableDestination, uniqueSampleRel));
                 }
+                catch (UnauthorizedAccessException) { /* old sibling staging cannot write to the parent */ }
+                finally { File.SetUnixFileMode(readOnlyParent, parentMode); }
+
+                yield return (copiedUnderReadOnlyParent,
+                    "existing destination: copy works when only the destination is writable");
+                yield return (!LeftoverStaging(writableDestination),
+                    "existing destination: no staging leftover inside the published bundle");
             }
 
             // ---- Opening B (no unique WAV dependency) still works ----
@@ -246,6 +322,10 @@ internal static class Rel014HistoryCopyRetryTests
             try { Directory.Delete(root, true); } catch { /* best-effort */ }
         }
     }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static byte[] ReadAcl(DirectoryInfo directory)
+        => directory.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
 
     /// <summary>True when the destination already has entries (the UI/service refusal condition).</summary>
     private static bool HasEntries(string path)

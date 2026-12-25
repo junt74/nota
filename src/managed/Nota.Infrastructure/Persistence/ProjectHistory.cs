@@ -17,9 +17,8 @@
 // version's top-level files back; the binaries are already there. A save prunes binaries no
 // version needs (BundleContent.PruneUnreferenced asks PinnedBinaries).
 //
-// OpenVersionAsCopy (#1098) stages into a sibling folder on the same volume, then
-// Directory.Move-publishes only after checkout succeeds — a failed copy leaves the
-// destination unused so the same path can be retried without a restart.
+// OpenVersionAsCopy (#1098) validates checkout in private staging before publishing.
+// Existing empty destinations keep their directory identity and access controls.
 
 using System;
 using System.Collections.Generic;
@@ -45,6 +44,8 @@ public enum HistoryCopyFailPoint
     BeforeCheckout,
     /// <summary>After checkout succeeds, before the staging folder is published.</summary>
     BeforePublish,
+    /// <summary>After the first file is published into an existing destination.</summary>
+    DuringPublish,
 }
 
 public sealed partial class ProjectHistory : IProjectHistory
@@ -53,7 +54,7 @@ public sealed partial class ProjectHistory : IProjectHistory
     private const string VersionsFile = "versions.json";
     private const string ObjectsDir = "objects";
     private const int HistoryFormat = 1;
-    /// <summary>Sibling staging prefix for <see cref="OpenVersionAsCopy"/> (same volume as the destination).</summary>
+    /// <summary>Private staging prefix for <see cref="OpenVersionAsCopy"/>.</summary>
     public const string OpenCopyStagingPrefix = ".nota-opencopy-";
 
     private static readonly object Gate = new();
@@ -62,10 +63,13 @@ public sealed partial class ProjectHistory : IProjectHistory
     /// retry (after clearing the hook) must succeed without restarting the process.</summary>
     public HistoryCopyFailPoint TestFailPoint { get; set; }
 
-    /// <summary>Test hook: after confirming the destination is still empty, before any
-    /// destination delete that a buggy cleanup might perform. A test plants a concurrent
-    /// file here to prove failure cleanup must not touch the destination.</summary>
+    /// <summary>Test hook: after confirming the destination has no unrelated entries,
+    /// before publication or failure cleanup. A test can plant a concurrent file here.</summary>
     public Action<string>? TestAfterEmptyDestinationCheck { get; set; }
+
+    /// <summary>Test hook: after publishing the payload into an existing destination,
+    /// immediately before moving the manifest into place.</summary>
+    public Action<string>? TestBeforeCopyManifestPublish { get; set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -227,36 +231,51 @@ public sealed partial class ProjectHistory : IProjectHistory
             if (DestinationHasEntries(toBundle))
                 throw new ProjectHistoryException("Choose a new name for the copy.");
 
-            // Sibling on the same volume so Directory.Move is a rename (Windows-safe).
-            string parent = Path.GetDirectoryName(Path.GetFullPath(toBundle.TrimEnd(
-                Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)))
+            // Stage inside an existing directory so no writes to its parent are needed.
+            // A new destination can still be published with a single same-volume move.
+            toBundle = Path.TrimEndingDirectorySeparator(Path.GetFullPath(toBundle));
+            bool existing = Directory.Exists(toBundle);
+            string container = existing ? toBundle : Path.GetDirectoryName(toBundle)
                 ?? throw new ProjectHistoryException("Choose a new name for the copy.");
-            string stagingRoot = Path.Combine(parent, OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
+            string stagingRoot = Path.Combine(container, OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
             string staging = Path.Combine(stagingRoot, "bundle");
             if (OperatingSystem.IsWindows())
                 Directory.CreateDirectory(stagingRoot);
             else
                 Directory.CreateDirectory(stagingRoot, PrivateStagingMode);
 
+            bool DestinationHasOtherEntries() =>
+                Directory.Exists(toBundle) && Directory.EnumerateFileSystemEntries(toBundle)
+                    .Any(entry => !string.Equals(entry, stagingRoot, StringComparison.Ordinal));
+
             try
             {
-                // The outer directory protects in-progress data. The bundle itself can use
-                // the normal creation mode until an existing destination mode is applied.
                 Directory.CreateDirectory(staging);
                 CopyToCore(fromBundle, staging, TestFailPoint);
                 FailIf(HistoryCopyFailPoint.BeforeCheckout);
                 CheckoutCore(staging, versionId);
                 FailIf(HistoryCopyFailPoint.BeforePublish);
-                PublishStagedCopy(staging, toBundle);
+
+                if (existing && !DestinationHasOtherEntries())
+                    TestAfterEmptyDestinationCheck?.Invoke(toBundle);
+                if (DestinationHasOtherEntries() || (!existing && Path.Exists(toBundle)))
+                    throw new ProjectHistoryException("Choose a new name for the copy.");
+
+                if (existing)
+                    PublishIntoExistingDirectory(staging, toBundle);
+                else
+                {
+                    try { Directory.Move(staging, toBundle); }
+                    catch (IOException) when (Path.Exists(toBundle))
+                    {
+                        throw new ProjectHistoryException("Choose a new name for the copy.");
+                    }
+                }
             }
             catch
             {
-                // All pre-publish writes are in staging. Never delete or clear the destination:
-                // another process may have created files there after our emptiness check (Gate
-                // is process-local). Leave the destination alone and report the error for retry.
-                if (TestAfterEmptyDestinationCheck is { } plant
-                    && Directory.Exists(toBundle)
-                    && !Directory.EnumerateFileSystemEntries(toBundle).Any())
+                if (TestAfterEmptyDestinationCheck is { } plant && Directory.Exists(toBundle)
+                    && !DestinationHasOtherEntries())
                     plant(toBundle);
                 throw;
             }
@@ -267,45 +286,62 @@ public sealed partial class ProjectHistory : IProjectHistory
         }
     }
 
-    /// <summary>Promotes a finished staging tree to <paramref name="toBundle"/>. Refuses if the
-    /// destination gained entries since the opening check; never deletes nonempty content.</summary>
-    private void PublishStagedCopy(string staging, string toBundle)
+    private void PublishIntoExistingDirectory(string staging, string destination)
     {
-        bool modeChanged = false;
+        var directories = new List<string>();
+        var files = new List<(string Published, string Staged)>();
+        string manifest = Path.Combine(staging, ProjectService.ManifestName);
         try
         {
-            if (Directory.Exists(toBundle))
-            {
-                if (DestinationHasEntries(toBundle))
-                    throw new ProjectHistoryException("Choose a new name for the copy.");
-                TestAfterEmptyDestinationCheck?.Invoke(toBundle);
-                if (DestinationHasEntries(toBundle))
-                    throw new ProjectHistoryException("Choose a new name for the copy.");
-
-                if (!OperatingSystem.IsWindows())
-                {
-                    File.SetUnixFileMode(staging, File.GetUnixFileMode(toBundle));
-                    modeChanged = true;
-                }
-
-                // Windows cannot replace a directory. A non-recursive delete refuses
-                // if another process adds an entry after the last check.
-                try { Directory.Delete(toBundle, recursive: false); }
-                catch (IOException) { throw new ProjectHistoryException("Choose a new name for the copy."); }
-            }
-
-            try { Directory.Move(staging, toBundle); }
-            catch (IOException) { throw new ProjectHistoryException("Choose a new name for the copy."); }
+            PublishDirectory(staging, destination);
+            // Readers can open the bundle once the manifest is present.
+            TestBeforeCopyManifestPublish?.Invoke(destination);
+            PublishFile(manifest, Path.Combine(destination, ProjectService.ManifestName));
         }
-        finally
+        catch
         {
-            if (modeChanged && !OperatingSystem.IsWindows() && Directory.Exists(staging))
+            // Move only files this attempt published back to staging. Remove directories
+            // non-recursively so concurrent additions keep their contents and location.
+            for (int index = files.Count - 1; index >= 0; index--)
             {
-                // A restrictive destination mode must not prevent staging cleanup.
-                try { File.SetUnixFileMode(staging, PrivateStagingMode); }
-                catch (IOException) { /* best-effort */ }
-                catch (UnauthorizedAccessException) { /* best-effort */ }
+                var (published, staged) = files[index];
+                try { File.Move(published, staged); }
+                catch (IOException) { /* best-effort rollback */ }
+                catch (UnauthorizedAccessException) { /* best-effort rollback */ }
             }
+            for (int index = directories.Count - 1; index >= 0; index--)
+            {
+                try { Directory.Delete(directories[index], recursive: false); }
+                catch (IOException) { /* may contain concurrent additions */ }
+                catch (UnauthorizedAccessException) { /* best-effort rollback */ }
+            }
+            throw;
+        }
+
+        void PublishDirectory(string source, string target)
+        {
+            foreach (string directory in Directory.GetDirectories(source))
+            {
+                string child = Path.Combine(target, Path.GetFileName(directory));
+                if (Path.Exists(child))
+                    throw new ProjectHistoryException("Choose a new name for the copy.");
+                Directory.CreateDirectory(child);
+                directories.Add(child);
+                PublishDirectory(directory, child);
+            }
+
+            foreach (string file in Directory.GetFiles(source))
+            {
+                if (!string.Equals(file, manifest, StringComparison.Ordinal))
+                    PublishFile(file, Path.Combine(target, Path.GetFileName(file)));
+            }
+        }
+
+        void PublishFile(string source, string target)
+        {
+            File.Move(source, target, overwrite: false);
+            files.Add((target, source));
+            FailIf(HistoryCopyFailPoint.DuringPublish);
         }
     }
 
