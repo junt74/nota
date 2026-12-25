@@ -222,6 +222,200 @@ internal static class Rel014HistoryCopyRetryTests
                 && Directory.GetFileSystemEntries(manifestRace).Length == 1,
                 "publish rollback: a concurrent manifest is kept and the staged payload is removed");
 
+            // ---- Rollback ownership: an already-published file replaced at the same path must survive ----
+            string replacedInPlace = Path.Combine(root, "ReplacedInPlace.nota");
+            Directory.CreateDirectory(replacedInPlace);
+            string replacedInPlaceSample = Path.Combine(replacedInPlace, uniqueSampleRel);
+            bool sampleWasPublishedBeforeInPlaceReplace = false;
+            history.TestBeforeCopyManifestPublish = _ =>
+            {
+                sampleWasPublishedBeforeInPlaceReplace = File.Exists(replacedInPlaceSample);
+                File.WriteAllText(replacedInPlaceSample, "replaced in place");
+                throw new IOException("simulated failure after concurrent in-place replacement");
+            };
+            bool inPlaceReplaceFailed = false;
+            try { history.OpenVersionAsCopy(src, replacedInPlace, versionA!); }
+            catch (IOException) { inPlaceReplaceFailed = true; }
+            finally { history.TestBeforeCopyManifestPublish = null; }
+            yield return (sampleWasPublishedBeforeInPlaceReplace && inPlaceReplaceFailed
+                && File.Exists(replacedInPlaceSample)
+                && File.ReadAllText(replacedInPlaceSample) == "replaced in place"
+                && !Directory.Exists(Path.Combine(replacedInPlace, ProjectHistory.HistoryDir))
+                && !LeftoverStaging(replacedInPlace),
+                "publish rollback: published file overwritten in place survives while owned payload rolls back");
+
+            string replacedAtomic = Path.Combine(root, "ReplacedAtomic.nota");
+            Directory.CreateDirectory(replacedAtomic);
+            string replacedAtomicSample = Path.Combine(replacedAtomic, uniqueSampleRel);
+            string replacedAtomicVersions = Path.Combine(replacedAtomic, ProjectHistory.HistoryDir, "versions.json");
+            byte[]? expectedVersionsBytes = null;
+            bool filesWerePublishedBeforeAtomicReplace = false;
+            history.TestBeforeCopyManifestPublish = _ =>
+            {
+                filesWerePublishedBeforeAtomicReplace =
+                    File.Exists(replacedAtomicSample) && File.Exists(replacedAtomicVersions);
+                string tmpSample = Path.Combine(root, "atomic-sample-replacement.tmp");
+                File.WriteAllText(tmpSample, "replaced by atomic rename");
+                File.Move(tmpSample, replacedAtomicSample, overwrite: true);
+
+                // Replace versions.json via atomic rename using identical bytes (new inode/FileId).
+                expectedVersionsBytes = File.ReadAllBytes(replacedAtomicVersions);
+                string tmpVersions = Path.Combine(root, "atomic-versions-replacement.tmp");
+                File.WriteAllBytes(tmpVersions, expectedVersionsBytes);
+                File.Move(tmpVersions, replacedAtomicVersions, overwrite: true);
+
+                File.WriteAllText(Path.Combine(replacedAtomic, ProjectService.ManifestName), "concurrent manifest");
+            };
+            bool atomicReplaceFailed = false;
+            try { history.OpenVersionAsCopy(src, replacedAtomic, versionA!); }
+            catch (IOException) { atomicReplaceFailed = true; }
+            finally { history.TestBeforeCopyManifestPublish = null; }
+            yield return (filesWerePublishedBeforeAtomicReplace && atomicReplaceFailed
+                && File.Exists(replacedAtomicSample)
+                && File.ReadAllText(replacedAtomicSample) == "replaced by atomic rename"
+                && File.Exists(replacedAtomicVersions)
+                && expectedVersionsBytes is not null
+                && File.ReadAllBytes(replacedAtomicVersions).SequenceEqual(expectedVersionsBytes)
+                && !Directory.Exists(Path.Combine(replacedAtomic, ProjectHistory.HistoryDir, "objects"))
+                && !LeftoverStaging(replacedAtomic),
+                "publish rollback: atomically replaced published files (changed or identical bytes) survive");
+
+            // ---- Failed rollback recovery: retry at same path succeeds once cause is removed ----
+            string rollbackRetry = Path.Combine(root, "RollbackRetry.nota");
+            Directory.CreateDirectory(rollbackRetry);
+            string blockedSample = Path.Combine(rollbackRetry, uniqueSampleRel);
+            history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure");
+            history.TestBeforeCopyRollbackFile = path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(blockedSample),
+                        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("simulated delete-share lock during rollback");
+            };
+            bool blockedPublishFailed = false;
+            try { history.OpenVersionAsCopy(src, rollbackRetry, versionA!); }
+            catch (IOException) { blockedPublishFailed = true; }
+            finally { history.TestBeforeCopyManifestPublish = null; }
+            yield return (blockedPublishFailed && File.Exists(blockedSample),
+                "failed rollback: locked published file remains until the lock is cleared");
+
+            // Retrying while the rollback block is still present must fail without losing recovery state.
+            bool retryWhileStillLockedFailed = false;
+            try { history.OpenVersionAsCopy(src, rollbackRetry, versionA!); }
+            catch (IOException) { retryWhileStillLockedFailed = true; }
+            finally { history.TestBeforeCopyRollbackFile = null; }
+            yield return (retryWhileStillLockedFailed && File.Exists(blockedSample),
+                "failed rollback: retry while lock persists reports I/O failure and keeps recovery state");
+
+            // Use a fresh ProjectHistory instance to verify recovery works from persisted state.
+            var freshHistory = new ProjectHistory("0.0.0-rel014");
+            freshHistory.OpenVersionAsCopy(src, rollbackRetry, versionA!);
+            yield return (freshHistory.Read(rollbackRetry).Head == versionA
+                && File.Exists(blockedSample)
+                && new FileInfo(blockedSample).Length == new FileInfo(uniqueSamplePath).Length
+                && !LeftoverStaging(rollbackRetry),
+                "failed rollback: removing the cause allows same-path recovery and copy retry");
+
+            // ---- Failed rollback recovery must never delete another process's files ----
+            string rollbackForeignAdded = Path.Combine(root, "RollbackForeignAdded.nota");
+            Directory.CreateDirectory(rollbackForeignAdded);
+            string blockedSampleWithForeign = Path.Combine(rollbackForeignAdded, uniqueSampleRel);
+            history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure");
+            history.TestBeforeCopyRollbackFile = path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(blockedSampleWithForeign),
+                        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("simulated rollback lock");
+            };
+            try { history.OpenVersionAsCopy(src, rollbackForeignAdded, versionA!); }
+            catch (IOException) { /* expected */ }
+            finally
+            {
+                history.TestBeforeCopyManifestPublish = null;
+                history.TestBeforeCopyRollbackFile = null;
+            }
+            string foreignTopFile = Path.Combine(rollbackForeignAdded, "foreign.txt");
+            string foreignNestedFile = Path.Combine(rollbackForeignAdded, "samples", "foreign-other.wav");
+            File.WriteAllText(foreignTopFile, "keep top foreign");
+            File.WriteAllText(foreignNestedFile, "keep nested foreign");
+            bool foreignAddedRefused = false;
+            try { history.OpenVersionAsCopy(src, rollbackForeignAdded, versionA!); }
+            catch (ProjectHistoryException ex) { foreignAddedRefused = ex.DestinationInUse; }
+            yield return (foreignAddedRefused
+                && !File.Exists(blockedSampleWithForeign)
+                && !LeftoverStaging(rollbackForeignAdded)
+                && File.Exists(foreignTopFile) && File.ReadAllText(foreignTopFile) == "keep top foreign"
+                && File.Exists(foreignNestedFile) && File.ReadAllText(foreignNestedFile) == "keep nested foreign",
+                "failed rollback recovery: cleans owned leftovers while preserving concurrent files");
+
+            string rollbackForeignTakeover = Path.Combine(root, "RollbackForeignTakeover.nota");
+            Directory.CreateDirectory(rollbackForeignTakeover);
+            string blockedSampleTakenOver = Path.Combine(rollbackForeignTakeover, uniqueSampleRel);
+            history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure");
+            history.TestBeforeCopyRollbackFile = path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(blockedSampleTakenOver),
+                        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("simulated rollback lock");
+            };
+            try { history.OpenVersionAsCopy(src, rollbackForeignTakeover, versionA!); }
+            catch (IOException) { /* expected */ }
+            finally
+            {
+                history.TestBeforeCopyManifestPublish = null;
+                history.TestBeforeCopyRollbackFile = null;
+            }
+            File.WriteAllText(blockedSampleTakenOver, "foreign takeover after failed rollback");
+            bool takeoverRefused = false;
+            try { history.OpenVersionAsCopy(src, rollbackForeignTakeover, versionA!); }
+            catch (ProjectHistoryException ex) { takeoverRefused = ex.DestinationInUse; }
+            yield return (takeoverRefused
+                && !LeftoverStaging(rollbackForeignTakeover)
+                && File.Exists(blockedSampleTakenOver)
+                && File.ReadAllText(blockedSampleTakenOver) == "foreign takeover after failed rollback",
+                "failed rollback recovery: keeps un-rolled-back file if another process replaced it before retry");
+
+            // ---- Real OS-level rollback block (Windows delete-share lock / Unix non-writable subdir) ----
+            if (OperatingSystem.IsWindows() || Environment.UserName != "root")
+            {
+                string osBlocked = Path.Combine(root, "RollbackOsLock.nota");
+                Directory.CreateDirectory(osBlocked);
+                string osBlockedSample = Path.Combine(osBlocked, uniqueSampleRel);
+                string osBlockedSamplesDir = Path.Combine(osBlocked, "samples");
+                FileStream? winNoDeleteShareHandle = null;
+                UnixFileMode savedSamplesDirMode = default;
+                history.TestBeforeCopyManifestPublish = _ =>
+                {
+                    if (OperatingSystem.IsWindows())
+                    {
+                        winNoDeleteShareHandle = new FileStream(
+                            osBlockedSample, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    }
+                    else
+                    {
+                        savedSamplesDirMode = File.GetUnixFileMode(osBlockedSamplesDir);
+                        File.SetUnixFileMode(osBlockedSamplesDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                    }
+                    throw new IOException("abort while OS lock prevents rolling back published sample");
+                };
+                bool osBlockedAttemptFailed = false;
+                try { history.OpenVersionAsCopy(src, osBlocked, versionA!); }
+                catch (IOException) { osBlockedAttemptFailed = true; }
+                finally { history.TestBeforeCopyManifestPublish = null; }
+
+                bool sampleRemainedWhileOsLocked = File.Exists(osBlockedSample);
+                if (OperatingSystem.IsWindows())
+                    winNoDeleteShareHandle?.Dispose();
+                else if (Directory.Exists(osBlockedSamplesDir))
+                    File.SetUnixFileMode(osBlockedSamplesDir, savedSamplesDirMode);
+
+                history.OpenVersionAsCopy(src, osBlocked, versionA!);
+                yield return (osBlockedAttemptFailed && sampleRemainedWhileOsLocked
+                    && history.Read(osBlocked).Head == versionA
+                    && File.Exists(osBlockedSample)
+                    && !LeftoverStaging(osBlocked),
+                    "failed rollback (OS lock): releasing the lock lets same-path retry recover and succeed");
+            }
+
             // Abort after a file was published and verify that the original directory
             // remains usable at the same path, with its access controls intact.
             string existing = Path.Combine(root, "Existing.nota");

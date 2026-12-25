@@ -25,10 +25,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 using Nota.Application.Localization;
 
 namespace Nota.Infrastructure;
@@ -54,6 +56,9 @@ public sealed partial class ProjectHistory : IProjectHistory
     private const string VersionsFile = "versions.json";
     private const string ObjectsDir = "objects";
     private const int HistoryFormat = 1;
+    private const int CopyRollbackFormat = 1;
+    private const string CopyRollbackFile = "rollback.json";
+    private const string CopyRollbackLockFile = "rollback.lock";
     /// <summary>Private staging prefix for <see cref="OpenVersionAsCopy"/>.</summary>
     public const string OpenCopyStagingPrefix = ".nota-opencopy-";
 
@@ -70,6 +75,10 @@ public sealed partial class ProjectHistory : IProjectHistory
     /// <summary>Test hook: after publishing the payload into an existing destination,
     /// immediately before moving the manifest into place.</summary>
     public Action<string>? TestBeforeCopyManifestPublish { get; set; }
+
+    /// <summary>Test hook: immediately before moving an owned published file out of the
+    /// destination during failure rollback or retry recovery.</summary>
+    public Action<string>? TestBeforeCopyRollbackFile { get; set; }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -227,16 +236,18 @@ public sealed partial class ProjectHistory : IProjectHistory
         lock (Gate)
         {
             if (SamePath(fromBundle, toBundle))
-                throw new ProjectHistoryException("Choose a new name for the copy.");
-            if (DestinationHasEntries(toBundle))
-                throw new ProjectHistoryException("Choose a new name for the copy.");
+                throw DestinationInUseException();
 
             // Stage inside an existing directory so no writes to its parent are needed.
             // A new destination can still be published with a single same-volume move.
             toBundle = Path.TrimEndingDirectorySeparator(Path.GetFullPath(toBundle));
+            RecoverFailedCopyRollbacks(toBundle);
+            if (DestinationHasEntries(toBundle))
+                throw DestinationInUseException();
+
             bool existing = Directory.Exists(toBundle);
             string container = existing ? toBundle : Path.GetDirectoryName(toBundle)
-                ?? throw new ProjectHistoryException("Choose a new name for the copy.");
+                ?? throw DestinationInUseException();
             string stagingRoot = Path.Combine(container, OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
             string staging = Path.Combine(stagingRoot, "bundle");
             if (OperatingSystem.IsWindows())
@@ -248,6 +259,7 @@ public sealed partial class ProjectHistory : IProjectHistory
                 Directory.Exists(toBundle) && Directory.EnumerateFileSystemEntries(toBundle)
                     .Any(entry => !string.Equals(entry, stagingRoot, StringComparison.Ordinal));
 
+            bool retainStagingForRecovery = false;
             try
             {
                 Directory.CreateDirectory(staging);
@@ -258,38 +270,42 @@ public sealed partial class ProjectHistory : IProjectHistory
 
                 if (existing && !DestinationHasOtherEntries())
                     TestAfterEmptyDestinationCheck?.Invoke(toBundle);
-                if (DestinationHasOtherEntries() || (!existing && Path.Exists(toBundle)))
-                    throw new ProjectHistoryException("Choose a new name for the copy.");
+                if (DestinationHasOtherEntries() || (!existing && EntryExistsNoFollow(toBundle)))
+                    throw DestinationInUseException();
 
                 if (existing)
-                    PublishIntoExistingDirectory(staging, toBundle);
+                    PublishIntoExistingDirectory(stagingRoot, staging, toBundle, out retainStagingForRecovery);
                 else
                 {
                     try { Directory.Move(staging, toBundle); }
-                    catch (IOException) when (Path.Exists(toBundle))
+                    catch (IOException) when (EntryExistsNoFollow(toBundle))
                     {
-                        throw new ProjectHistoryException("Choose a new name for the copy.");
+                        throw DestinationInUseException();
                     }
                 }
             }
             catch
             {
-                if (TestAfterEmptyDestinationCheck is { } plant && Directory.Exists(toBundle)
+                if (!retainStagingForRecovery
+                    && TestAfterEmptyDestinationCheck is { } plant && Directory.Exists(toBundle)
                     && !DestinationHasOtherEntries())
                     plant(toBundle);
                 throw;
             }
             finally
             {
-                TryDeleteDir(stagingRoot);
+                if (!retainStagingForRecovery)
+                    TryDeleteDir(stagingRoot);
             }
         }
     }
 
-    private void PublishIntoExistingDirectory(string staging, string destination)
+    private void PublishIntoExistingDirectory(
+        string stagingRoot, string staging, string destination, out bool retainStagingForRecovery)
     {
-        var directories = new List<string>();
-        var files = new List<(string Published, string Staged)>();
+        retainStagingForRecovery = false;
+        var directories = new List<PublishedDirectoryRecord>();
+        var files = new List<PublishedFileRecord>();
         string manifest = Path.Combine(staging, ProjectService.ManifestName);
         try
         {
@@ -300,20 +316,37 @@ public sealed partial class ProjectHistory : IProjectHistory
         }
         catch
         {
-            // Move only files this attempt published back to staging. Remove directories
-            // non-recursively so concurrent additions keep their contents and location.
+            // Roll back only items still confirmed owned by this attempt. If an owned item
+            // cannot be rolled back (e.g. a concurrent handle without delete sharing), keep a
+            // private rollback journal so a later retry can recover once the lock is cleared.
+            var unresolvedFiles = new List<PublishedFileRecord>();
             for (int index = files.Count - 1; index >= 0; index--)
             {
-                var (published, staged) = files[index];
-                try { File.Move(published, staged); }
-                catch (IOException) { /* best-effort rollback */ }
-                catch (UnauthorizedAccessException) { /* best-effort rollback */ }
+                var record = files[index];
+                if (RollbackOwnedFile(destination, stagingRoot, directories, record, out _) == RollbackResult.Blocked)
+                    unresolvedFiles.Add(record);
             }
+            unresolvedFiles.Reverse();
+
+            var unresolvedDirs = new List<PublishedDirectoryRecord>();
             for (int index = directories.Count - 1; index >= 0; index--)
             {
-                try { Directory.Delete(directories[index], recursive: false); }
-                catch (IOException) { /* may contain concurrent additions */ }
-                catch (UnauthorizedAccessException) { /* best-effort rollback */ }
+                var dirRecord = directories[index];
+                if (RollbackOwnedDirectory(destination, directories, dirRecord, unresolvedFiles, unresolvedDirs, out _)
+                    == RollbackResult.Blocked)
+                    unresolvedDirs.Add(dirRecord);
+            }
+            unresolvedDirs.Reverse();
+
+            if (unresolvedFiles.Count > 0 || unresolvedDirs.Count > 0)
+            {
+                TryDeleteDir(staging);
+                if (TryWriteRollbackJournal(stagingRoot, new CopyRollbackJournal
+                    {
+                        Files = unresolvedFiles,
+                        Directories = unresolvedDirs,
+                    }))
+                    retainStagingForRecovery = true;
             }
             throw;
         }
@@ -323,10 +356,15 @@ public sealed partial class ProjectHistory : IProjectHistory
             foreach (string directory in Directory.GetDirectories(source))
             {
                 string child = Path.Combine(target, Path.GetFileName(directory));
-                if (Path.Exists(child))
-                    throw new ProjectHistoryException("Choose a new name for the copy.");
+                if (EntryExistsNoFollow(child))
+                    throw DestinationInUseException();
                 Directory.CreateDirectory(child);
-                directories.Add(child);
+                var snapshot = CopyPathIdentity.InspectNoFollow(child);
+                directories.Add(new PublishedDirectoryRecord
+                {
+                    RelativePath = NormalizeRelativePath(Path.GetRelativePath(destination, child)),
+                    Identity = snapshot.Identity,
+                });
                 PublishDirectory(directory, child);
             }
 
@@ -339,8 +377,9 @@ public sealed partial class ProjectHistory : IProjectHistory
 
         void PublishFile(string source, string target)
         {
+            var record = CaptureStagedFileRecord(destination, source, target);
             File.Move(source, target, overwrite: false);
-            files.Add((target, source));
+            files.Add(record);
             FailIf(HistoryCopyFailPoint.DuringPublish);
         }
     }
@@ -642,18 +681,705 @@ public sealed partial class ProjectHistory : IProjectHistory
             throw new IOException($"history copy test barrier: {point}");
     }
 
+    private static ProjectHistoryException DestinationInUseException()
+        => new("Choose a new name for the copy.") { DestinationInUse = true };
+
+    private static bool EntryExistsNoFollow(string path) => CopyPathIdentity.InspectNoFollow(path).Exists;
+
     private static bool DestinationHasEntries(string bundleDir)
         => Directory.Exists(bundleDir) && Directory.EnumerateFileSystemEntries(bundleDir).Any();
 
     private static bool SamePath(string a, string b)
         => string.Equals(Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                          Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-                         OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+                         PathStringComparison);
+
+    private static StringComparison PathStringComparison
+        => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
     private static void TryDeleteDir(string path)
     {
         if (string.IsNullOrEmpty(path)) return;
-        try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch { /* best-effort */ }
+        try
+        {
+            if (!Directory.Exists(path)) return;
+            ClearReadOnlyAttributesIfWindows(path);
+            Directory.Delete(path, recursive: true);
+        }
+        catch { /* best-effort */ }
+    }
+
+    private static void ClearReadOnlyAttributesIfWindows(string directory)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            foreach (string entry in Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.AllDirectories))
+                ClearReadOnlyFileIfWindows(entry);
+            ClearReadOnlyFileIfWindows(directory);
+        }
+        catch { /* best-effort */ }
+    }
+
+    private static void ClearReadOnlyFileIfWindows(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        }
+        catch { /* best-effort */ }
+    }
+
+    // --- copy rollback ownership & recovery --------------------------------
+
+    private readonly record struct FsObjectId(ulong Volume, ulong High, ulong Low);
+
+    private readonly record struct PathSnapshot(
+        bool Exists, bool IsRegularFile, bool IsDirectory, bool IsReparsePoint,
+        FsObjectId? Identity, long Length, long LastWriteStamp)
+    {
+        public static readonly PathSnapshot NotFound = default;
+    }
+
+    private sealed class PublishedFileRecord
+    {
+        public string RelativePath { get; set; } = "";
+        public FsObjectId? Identity { get; set; }
+        public long Length { get; set; }
+        public long LastWriteStamp { get; set; }
+        public string Sha256 { get; set; } = "";
+    }
+
+    private sealed class PublishedDirectoryRecord
+    {
+        public string RelativePath { get; set; } = "";
+        public FsObjectId? Identity { get; set; }
+    }
+
+    private sealed class CopyRollbackJournal
+    {
+        public int Format { get; set; } = CopyRollbackFormat;
+        public List<PublishedFileRecord> Files { get; set; } = new();
+        public List<PublishedDirectoryRecord> Directories { get; set; } = new();
+    }
+
+    private enum RollbackResult { Removed, Foreign, Blocked }
+    private enum FileOwnership { Missing, Owned, Foreign, Blocked }
+    private enum ParentStatus { Ok, Missing, Foreign, Blocked }
+
+    private static string NormalizeRelativePath(string relativePath) => relativePath.Replace('\\', '/');
+
+    private static PublishedFileRecord CaptureStagedFileRecord(string destination, string stagedSource, string target)
+    {
+        var snapshot = CopyPathIdentity.InspectNoFollow(stagedSource);
+        using var stream = new FileStream(stagedSource, FileMode.Open, FileAccess.Read, FileShare.Read);
+        string sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        return new PublishedFileRecord
+        {
+            RelativePath = NormalizeRelativePath(Path.GetRelativePath(destination, target)),
+            Identity = snapshot.Identity,
+            Length = snapshot.Length,
+            LastWriteStamp = snapshot.LastWriteStamp,
+            Sha256 = sha256,
+        };
+    }
+
+    private static bool TryWriteRollbackJournal(string journalDir, CopyRollbackJournal journal)
+    {
+        try
+        {
+            Directory.CreateDirectory(journalDir);
+            string json = JsonSerializer.Serialize(journal, JsonOpts);
+            BundleContent.WriteAtomic(Path.Combine(journalDir, CopyRollbackFile), tmp => File.WriteAllText(tmp, json));
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private void RecoverFailedCopyRollbacks(string destination)
+    {
+        PathSnapshot rootSnap;
+        try { rootSnap = CopyPathIdentity.InspectNoFollow(destination); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+        if (!rootSnap.Exists || rootSnap.IsReparsePoint || !rootSnap.IsDirectory) return;
+
+        string[] candidates;
+        try { candidates = Directory.GetDirectories(destination, OpenCopyStagingPrefix + "*"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+        Array.Sort(candidates, StringComparer.Ordinal);
+
+        foreach (string journalDir in candidates)
+        {
+            PathSnapshot dirSnap, fileSnap;
+            try
+            {
+                dirSnap = CopyPathIdentity.InspectNoFollow(journalDir);
+                if (!dirSnap.Exists || dirSnap.IsReparsePoint || !dirSnap.IsDirectory) continue;
+                fileSnap = CopyPathIdentity.InspectNoFollow(Path.Combine(journalDir, CopyRollbackFile));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }
+            if (!fileSnap.Exists || fileSnap.IsReparsePoint || !fileSnap.IsRegularFile) continue;
+
+            string journalPath = Path.Combine(journalDir, CopyRollbackFile);
+            string lockPath = Path.Combine(journalDir, CopyRollbackLockFile);
+            var lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            try
+            {
+                var lockedSnap = CopyPathIdentity.InspectNoFollow(journalPath);
+                if (!lockedSnap.Exists) continue;
+                if (lockedSnap.IsReparsePoint || !lockedSnap.IsRegularFile) continue;
+
+                CopyRollbackJournal? journal;
+                try { journal = JsonSerializer.Deserialize<CopyRollbackJournal>(File.ReadAllText(journalPath), JsonOpts); }
+                catch (JsonException) { continue; }
+                if (journal is null || journal.Format != CopyRollbackFormat || !AllJournalPathsValid(journal))
+                    continue;
+
+                TryDeleteDir(Path.Combine(journalDir, "bundle"));
+
+                Exception? firstError = null;
+                var unresolvedFiles = new List<PublishedFileRecord>();
+                for (int i = journal.Files.Count - 1; i >= 0; i--)
+                {
+                    var record = journal.Files[i];
+                    if (RollbackOwnedFile(destination, journalDir, journal.Directories, record, out var err)
+                        == RollbackResult.Blocked)
+                    {
+                        unresolvedFiles.Add(record);
+                        firstError ??= err;
+                    }
+                }
+                unresolvedFiles.Reverse();
+
+                var unresolvedDirs = new List<PublishedDirectoryRecord>();
+                for (int i = journal.Directories.Count - 1; i >= 0; i--)
+                {
+                    var dirRecord = journal.Directories[i];
+                    if (RollbackOwnedDirectory(destination, journal.Directories, dirRecord, unresolvedFiles, unresolvedDirs, out var err)
+                        == RollbackResult.Blocked)
+                    {
+                        unresolvedDirs.Add(dirRecord);
+                        firstError ??= err;
+                    }
+                }
+                unresolvedDirs.Reverse();
+
+                if (unresolvedFiles.Count > 0 || unresolvedDirs.Count > 0)
+                {
+                    TryWriteRollbackJournal(journalDir, new CopyRollbackJournal
+                    {
+                        Files = unresolvedFiles,
+                        Directories = unresolvedDirs,
+                    });
+                    throw firstError ?? new IOException("Unable to finish rolling back the previous failed copy.");
+                }
+            }
+            finally
+            {
+                lockStream.Dispose();
+            }
+
+            DeleteRecoveredJournalDirectory(journalDir, journalPath);
+        }
+    }
+
+    private static void DeleteRecoveredJournalDirectory(string journalDir, string journalPath)
+    {
+        foreach (string entry in Directory.EnumerateFileSystemEntries(journalDir))
+        {
+            if (SamePath(entry, journalPath)) continue;
+            if (Directory.Exists(entry) && !CopyPathIdentity.InspectNoFollow(entry).IsReparsePoint)
+            {
+                ClearReadOnlyAttributesIfWindows(entry);
+                Directory.Delete(entry, recursive: true);
+            }
+            else
+            {
+                ClearReadOnlyFileIfWindows(entry);
+                File.Delete(entry);
+            }
+        }
+        ClearReadOnlyFileIfWindows(journalPath);
+        File.Delete(journalPath);
+        try
+        {
+            ClearReadOnlyFileIfWindows(journalDir);
+            Directory.Delete(journalDir, recursive: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            TryWriteRollbackJournal(journalDir, new CopyRollbackJournal());
+            throw;
+        }
+    }
+
+    private static bool AllJournalPathsValid(CopyRollbackJournal journal)
+        => journal.Files.All(f => TrySplitSafeRelativeSegments(f.RelativePath, out _))
+           && journal.Directories.All(d => TrySplitSafeRelativeSegments(d.RelativePath, out _));
+
+    private static bool TrySplitSafeRelativeSegments(string relativePath, out string[] segments)
+    {
+        segments = [];
+        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+            return false;
+        string[] parts = relativePath.Split(['/', '\\']);
+        if (parts.Length == 0 || parts[0].StartsWith(OpenCopyStagingPrefix, PathStringComparison))
+            return false;
+        foreach (string part in parts)
+        {
+            if (string.IsNullOrEmpty(part) || part is "." or "..")
+                return false;
+        }
+        segments = parts;
+        return true;
+    }
+
+    private static ParentStatus CheckContainedParents(
+        string destination, string[] segments, IReadOnlyList<PublishedDirectoryRecord> knownDirectories, out Exception? error)
+    {
+        error = null;
+        string current = destination;
+        string currentRel = "";
+        for (int i = 0; i < segments.Length - 1; i++)
+        {
+            current = Path.Combine(current, segments[i]);
+            currentRel = i == 0 ? segments[i] : currentRel + "/" + segments[i];
+            PathSnapshot snap;
+            try { snap = CopyPathIdentity.InspectNoFollow(current); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                error = ex;
+                return ParentStatus.Blocked;
+            }
+            if (!snap.Exists) return ParentStatus.Missing;
+            if (snap.IsReparsePoint || !snap.IsDirectory) return ParentStatus.Foreign;
+
+            var known = knownDirectories.FirstOrDefault(d => string.Equals(d.RelativePath, currentRel, PathStringComparison));
+            if (known?.Identity is { } expectedId && snap.Identity is { } actualId && actualId != expectedId)
+                return ParentStatus.Foreign;
+        }
+        return ParentStatus.Ok;
+    }
+
+    private RollbackResult RollbackOwnedFile(
+        string destination, string scratchDir, IReadOnlyList<PublishedDirectoryRecord> knownDirectories,
+        PublishedFileRecord record, out Exception? error)
+    {
+        error = null;
+        if (!TrySplitSafeRelativeSegments(record.RelativePath, out var segments))
+            return RollbackResult.Foreign;
+
+        switch (CheckContainedParents(destination, segments, knownDirectories, out error))
+        {
+            case ParentStatus.Missing: return RollbackResult.Removed;
+            case ParentStatus.Foreign: return RollbackResult.Foreign;
+            case ParentStatus.Blocked: return RollbackResult.Blocked;
+        }
+
+        string fullPath = Path.Combine(destination, Path.Combine(segments));
+        switch (InspectFileOwnership(fullPath, record, out error))
+        {
+            case FileOwnership.Missing: return RollbackResult.Removed;
+            case FileOwnership.Foreign: return RollbackResult.Foreign;
+            case FileOwnership.Blocked: return RollbackResult.Blocked;
+        }
+
+        string parked = Path.Combine(scratchDir, "rb-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            TestBeforeCopyRollbackFile?.Invoke(fullPath);
+            File.Move(fullPath, parked, overwrite: false);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return RollbackResult.Removed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex;
+            return RollbackResult.Blocked;
+        }
+
+        // Guard against a concurrent atomic replace between ownership inspection and File.Move.
+        if (InspectFileOwnership(parked, record, out _) == FileOwnership.Foreign)
+        {
+            try { File.Move(parked, fullPath, overwrite: false); } catch { /* another writer already took fullPath */ }
+            return RollbackResult.Foreign;
+        }
+
+        ClearReadOnlyFileIfWindows(parked);
+        TryDelete(parked);
+        return RollbackResult.Removed;
+    }
+
+    private static FileOwnership InspectFileOwnership(string path, PublishedFileRecord record, out Exception? error)
+    {
+        error = null;
+        try
+        {
+            var before = CopyPathIdentity.InspectNoFollow(path);
+            if (!before.Exists) return FileOwnership.Missing;
+            if (!MatchesFileMetadata(before, record)) return FileOwnership.Foreign;
+
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (stream.Length != record.Length) return FileOwnership.Foreign;
+                string sha = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+                if (!string.Equals(sha, record.Sha256, StringComparison.Ordinal))
+                    return FileOwnership.Foreign;
+            }
+
+            var after = CopyPathIdentity.InspectNoFollow(path);
+            if (!after.Exists) return FileOwnership.Missing;
+            return MatchesFileMetadata(after, record) ? FileOwnership.Owned : FileOwnership.Foreign;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return FileOwnership.Missing;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex;
+            return FileOwnership.Blocked;
+        }
+    }
+
+    private static bool MatchesFileMetadata(in PathSnapshot actual, PublishedFileRecord expected)
+    {
+        if (actual.IsReparsePoint || !actual.IsRegularFile) return false;
+        if (expected.Identity is { } expectedId && actual.Identity is { } actualId && actualId != expectedId)
+            return false;
+        return actual.Length == expected.Length && actual.LastWriteStamp == expected.LastWriteStamp;
+    }
+
+    private static RollbackResult RollbackOwnedDirectory(
+        string destination, IReadOnlyList<PublishedDirectoryRecord> knownDirectories,
+        PublishedDirectoryRecord dirRecord,
+        IReadOnlyList<PublishedFileRecord> unresolvedFiles,
+        IReadOnlyList<PublishedDirectoryRecord> unresolvedDirs,
+        out Exception? error)
+    {
+        error = null;
+        if (!TrySplitSafeRelativeSegments(dirRecord.RelativePath, out var segments))
+            return RollbackResult.Foreign;
+
+        switch (CheckContainedParents(destination, segments, knownDirectories, out error))
+        {
+            case ParentStatus.Missing: return RollbackResult.Removed;
+            case ParentStatus.Foreign: return RollbackResult.Foreign;
+            case ParentStatus.Blocked: return RollbackResult.Blocked;
+        }
+
+        string fullPath = Path.Combine(destination, Path.Combine(segments));
+        PathSnapshot snap;
+        try { snap = CopyPathIdentity.InspectNoFollow(fullPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex;
+            return RollbackResult.Blocked;
+        }
+        if (!snap.Exists) return RollbackResult.Removed;
+        if (snap.IsReparsePoint || !snap.IsDirectory) return RollbackResult.Foreign;
+        if (dirRecord.Identity is { } expectedId && snap.Identity is { } actualId && actualId != expectedId)
+            return RollbackResult.Foreign;
+
+        if (HasUnresolvedDescendant(dirRecord.RelativePath, unresolvedFiles, unresolvedDirs))
+            return RollbackResult.Blocked;
+
+        bool hasEntries;
+        try { hasEntries = Directory.EnumerateFileSystemEntries(fullPath).Any(); }
+        catch (Exception ex) when (ex is DirectoryNotFoundException) { return RollbackResult.Removed; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex;
+            return RollbackResult.Blocked;
+        }
+        if (hasEntries)
+            return RollbackResult.Foreign; // holds only concurrent / replaced entries owned elsewhere
+
+        try
+        {
+            ClearReadOnlyFileIfWindows(fullPath);
+            Directory.Delete(fullPath, recursive: false);
+            return RollbackResult.Removed;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return RollbackResult.Removed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            try
+            {
+                if (Directory.Exists(fullPath) && Directory.EnumerateFileSystemEntries(fullPath).Any())
+                    return RollbackResult.Foreign;
+            }
+            catch { /* directory itself is locked or unreadable */ }
+            error = ex;
+            return RollbackResult.Blocked;
+        }
+    }
+
+    private static bool HasUnresolvedDescendant(
+        string directoryRelativePath,
+        IReadOnlyList<PublishedFileRecord> unresolvedFiles,
+        IReadOnlyList<PublishedDirectoryRecord> unresolvedDirs)
+    {
+        string prefix = directoryRelativePath + "/";
+        return unresolvedFiles.Any(f => f.RelativePath.StartsWith(prefix, PathStringComparison))
+               || unresolvedDirs.Any(d => d.RelativePath.StartsWith(prefix, PathStringComparison));
+    }
+
+    private static unsafe partial class CopyPathIdentity
+    {
+        public static PathSnapshot InspectNoFollow(string path)
+        {
+            if (OperatingSystem.IsLinux()) return InspectLinux(path);
+            if (OperatingSystem.IsMacOS()) return InspectMac(path);
+            if (OperatingSystem.IsWindows()) return InspectWindows(path);
+            return InspectFallback(path);
+        }
+
+        // --- Linux: statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, ...) --------
+
+        private const int AtFdCwd = -100;
+        private const int AtSymlinkNoFollow = 0x100;
+        private const uint StatxType = 0x0001u;
+        private const uint StatxMtime = 0x0040u;
+        private const uint StatxIno = 0x0100u;
+        private const uint StatxSize = 0x0200u;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LinuxStatxTimestamp
+        {
+            public long Sec;
+            public uint Nsec;
+            public int Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LinuxStatx
+        {
+            public uint Mask;
+            public uint Blksize;
+            public ulong Attributes;
+            public uint Nlink;
+            public uint Uid;
+            public uint Gid;
+            public ushort Mode;
+            public ushort Spare0;
+            public ulong Ino;
+            public ulong Size;
+            public ulong Blocks;
+            public ulong AttributesMask;
+            public LinuxStatxTimestamp Atime;
+            public LinuxStatxTimestamp Btime;
+            public LinuxStatxTimestamp Ctime;
+            public LinuxStatxTimestamp Mtime;
+            public uint RdevMajor;
+            public uint RdevMinor;
+            public uint DevMajor;
+            public uint DevMinor;
+            public ulong MntId;
+            public uint DioMemAlign;
+            public uint DioOffsetAlign;
+            public fixed ulong Spare3[12];
+        }
+
+        [LibraryImport("libc", EntryPoint = "statx", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        private static partial int LinuxStatxCall(int dirfd, string pathname, int flags, uint mask, out LinuxStatx buf);
+
+        private static PathSnapshot InspectLinux(string path)
+        {
+            const uint want = StatxType | StatxIno | StatxSize | StatxMtime;
+            if (LinuxStatxCall(AtFdCwd, path, AtSymlinkNoFollow, want, out var stx) != 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno is 2 or 20) return PathSnapshot.NotFound; // ENOENT, ENOTDIR
+                if (errno is 1 or 13) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (errno {errno}).");
+                throw new IOException($"Failed inspecting '{path}' (errno {errno}).");
+            }
+            ushort kind = (ushort)(stx.Mode & 0xF000);
+            bool isLink = kind == 0xA000;
+            bool isDir = kind == 0x4000;
+            bool isReg = kind == 0x8000;
+            ulong dev = ((ulong)stx.DevMajor << 32) | stx.DevMinor;
+            FsObjectId? id = (stx.Mask & StatxIno) != 0 && stx.Ino != 0 ? new FsObjectId(dev, 0, stx.Ino) : null;
+            long mtime = unchecked(stx.Mtime.Sec * 1_000_000_000L + stx.Mtime.Nsec);
+            return new PathSnapshot(true, isReg, isDir, isLink, id, (long)stx.Size, mtime);
+        }
+
+        // --- macOS: getattrlist(..., FSOPT_NOFOLLOW) -----------------------
+
+        private const string MacSystemLibrary = "/usr/lib/libSystem.B.dylib";
+        private const ushort AttrBitMapCount = 5;
+        private const uint AttrCmnDevId = 0x00000002u;
+        private const uint AttrCmnObjType = 0x00000008u;
+        private const uint AttrCmnFileId = 0x02000000u;
+        private const uint FsOptNoFollow = 0x00000001u;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MacAttrList
+        {
+            public ushort BitmapCount;
+            public ushort Reserved;
+            public uint CommonAttr;
+            public uint VolAttr;
+            public uint DirAttr;
+            public uint FileAttr;
+            public uint ForkAttr;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct MacAttrBuf
+        {
+            public uint Length;
+            public int DevId;
+            public uint ObjType;
+            public ulong FileId;
+        }
+
+        [LibraryImport(MacSystemLibrary, EntryPoint = "getattrlist", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        private static partial int MacGetAttrList(string path, ref MacAttrList attrList, out MacAttrBuf attrBuf, nuint attrBufSize, uint options);
+
+        private static PathSnapshot InspectMac(string path)
+        {
+            var list = new MacAttrList
+            {
+                BitmapCount = AttrBitMapCount,
+                CommonAttr = AttrCmnDevId | AttrCmnObjType | AttrCmnFileId,
+            };
+            if (MacGetAttrList(path, ref list, out var buf, (nuint)sizeof(MacAttrBuf), FsOptNoFollow) != 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno is 2 or 20) return PathSnapshot.NotFound; // ENOENT, ENOTDIR
+                if (errno is 1 or 13) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (errno {errno}).");
+                throw new IOException($"Failed inspecting '{path}' (errno {errno}).");
+            }
+            // fsobj_type_t in <sys/vnode.h>: VREG = 1, VDIR = 2, VLNK = 5
+            bool isReg = buf.ObjType == 1;
+            bool isDir = buf.ObjType == 2;
+            bool isLink = buf.ObjType == 5;
+            FsObjectId? id = buf.FileId != 0 ? new FsObjectId((uint)buf.DevId, 0, buf.FileId) : null;
+            long length = 0, mtime = 0;
+            if (isReg)
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists || fi.LinkTarget is not null) return new PathSnapshot(true, false, false, true, id, 0, 0);
+                length = fi.Length;
+                mtime = fi.LastWriteTimeUtc.Ticks;
+            }
+            return new PathSnapshot(true, isReg, isDir, isLink, id, length, mtime);
+        }
+
+        // --- Windows: CreateFileW(0, ..., BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+
+        private const uint WinShareAll = 0x00000001u | 0x00000002u | 0x00000004u;
+        private const uint WinOpenExisting = 3u;
+        private const uint WinFlagBackupAndReparse = 0x02000000u | 0x00200000u;
+        private const uint WinAttrDirectory = 0x00000010u;
+        private const uint WinAttrReparsePoint = 0x00000400u;
+        private const int WinFileIdInfoClass = 18;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinByHandleFileInfo
+        {
+            public uint FileAttributes;
+            public uint CreationTimeLow;
+            public uint CreationTimeHigh;
+            public uint LastAccessTimeLow;
+            public uint LastAccessTimeHigh;
+            public uint LastWriteTimeLow;
+            public uint LastWriteTimeHigh;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WinFileIdInfo
+        {
+            public ulong VolumeSerialNumber;
+            public ulong IdLow;
+            public ulong IdHigh;
+        }
+
+        [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+        private static partial SafeFileHandle WinCreateFile(
+            string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
+            uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "GetFileInformationByHandle", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool WinGetFileInfo(SafeFileHandle hFile, out WinByHandleFileInfo lpFileInformation);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool WinGetFileInfoEx(
+            SafeFileHandle hFile, int fileInformationClass, out WinFileIdInfo lpFileInformation, uint dwBufferSize);
+
+        private static PathSnapshot InspectWindows(string path)
+        {
+            using var handle = WinCreateFile(path, 0, WinShareAll, nint.Zero, WinOpenExisting, WinFlagBackupAndReparse, nint.Zero);
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err is 2 or 3) return PathSnapshot.NotFound; // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                if (err == 5) throw new UnauthorizedAccessException($"Access denied inspecting '{path}' (Win32 {err}).");
+                throw new IOException($"Failed inspecting '{path}' (Win32 {err}).");
+            }
+            if (!WinGetFileInfo(handle, out var info))
+            {
+                int err = Marshal.GetLastPInvokeError();
+                throw new IOException($"GetFileInformationByHandle failed for '{path}' (Win32 {err}).");
+            }
+            bool isReparse = (info.FileAttributes & WinAttrReparsePoint) != 0;
+            bool isDir = !isReparse && (info.FileAttributes & WinAttrDirectory) != 0;
+            bool isReg = !isReparse && !isDir;
+            long size = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+            long mtime = ((long)info.LastWriteTimeHigh << 32) | info.LastWriteTimeLow;
+
+            FsObjectId? id = null;
+            if (WinGetFileInfoEx(handle, WinFileIdInfoClass, out var id128, (uint)sizeof(WinFileIdInfo))
+                && (id128.IdHigh != 0 || id128.IdLow != 0))
+            {
+                id = new FsObjectId(id128.VolumeSerialNumber, id128.IdHigh, id128.IdLow);
+            }
+            else
+            {
+                ulong idx = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                if (idx != 0) id = new FsObjectId(info.VolumeSerialNumber, 0, idx);
+            }
+            return new PathSnapshot(true, isReg, isDir, isReparse, id, size, mtime);
+        }
+
+        private static PathSnapshot InspectFallback(string path)
+        {
+            var fi = new FileInfo(path);
+            var di = new DirectoryInfo(path);
+            if (fi.LinkTarget is not null || di.LinkTarget is not null)
+                return new PathSnapshot(true, false, false, true, null, 0, 0);
+            if (di.Exists)
+            {
+                bool reparse = (di.Attributes & FileAttributes.ReparsePoint) != 0;
+                return new PathSnapshot(true, false, !reparse, reparse, null, 0, 0);
+            }
+            if (fi.Exists)
+            {
+                bool reparse = (fi.Attributes & FileAttributes.ReparsePoint) != 0;
+                return new PathSnapshot(true, !reparse, false, reparse, null, fi.Length, fi.LastWriteTimeUtc.Ticks);
+            }
+            return PathSnapshot.NotFound;
+        }
     }
 
     private static Node? Find(HistoryDoc doc, string? id)

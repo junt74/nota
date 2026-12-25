@@ -68,7 +68,10 @@ public readonly record struct ProjectHistorySize(long Total, long HistoryOnly);
 
 /// <summary>History is unreadable (damaged, or from a newer Nota) or a version can't be
 /// restored (its files are missing). The working copy is never touched when this is thrown.</summary>
-public sealed class ProjectHistoryException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class ProjectHistoryException(string message, Exception? inner = null) : Exception(message, inner)
+{
+    public bool DestinationInUse { get; init; }
+}
 
 /// <summary>Version history of a <c>.nota</c> bundle, kept inside the bundle. A version is
 /// recorded on each explicit save; switching restores a version's files into the bundle

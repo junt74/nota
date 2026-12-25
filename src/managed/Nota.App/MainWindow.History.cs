@@ -166,9 +166,9 @@ public partial class MainWindow : IHistoryHost, Nota.Mcp.IProjectVersionsAccess
         string suggested = $"{Path.GetFileNameWithoutExtension(src)} ({version.CreatedAt.LocalDateTime:yyyy-MM-dd HH.mm}).nota";
         var dst = await PickProjectPathAsync(Loc.T("main.history.open_version_as_a_new"), suggested);
         if (dst is null) return false;
-        if (SamePath(src, dst) || (Directory.Exists(dst) && Directory.EnumerateFileSystemEntries(dst).Any()))
-        { _vm.StatusText = Loc.T("main.history.choose_a_new_name_for"); return false; }
         try { _history.OpenVersionAsCopy(src, dst, versionId); }
+        catch (ProjectHistoryException ex) when (ex.DestinationInUse)
+        { _vm.StatusText = Loc.T("main.history.choose_a_new_name_for"); return false; }
         catch (Exception ex) when (ex is ProjectHistoryException or IOException or UnauthorizedAccessException)
         {
             App.Services.GetRequiredService<ILogSink>().Error("Opening a project version as a copy failed", ex);
