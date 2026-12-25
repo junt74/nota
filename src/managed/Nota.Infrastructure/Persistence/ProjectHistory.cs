@@ -215,6 +215,9 @@ public sealed partial class ProjectHistory : IProjectHistory
         lock (Gate) { CopyToCore(fromBundle, toBundle); }
     }
 
+    private const UnixFileMode PrivateStagingMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
     public void OpenVersionAsCopy(string fromBundle, string toBundle, string versionId)
     {
         lock (Gate)
@@ -228,28 +231,38 @@ public sealed partial class ProjectHistory : IProjectHistory
             string parent = Path.GetDirectoryName(Path.GetFullPath(toBundle.TrimEnd(
                 Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)))
                 ?? throw new ProjectHistoryException("Choose a new name for the copy.");
-            string staging = Path.Combine(parent, OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
+            string stagingRoot = Path.Combine(parent, OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
+            string staging = Path.Combine(stagingRoot, "bundle");
+            if (OperatingSystem.IsWindows())
+                Directory.CreateDirectory(stagingRoot);
+            else
+                Directory.CreateDirectory(stagingRoot, PrivateStagingMode);
+
             try
             {
+                // The outer directory protects in-progress data. The bundle itself can use
+                // the normal creation mode until an existing destination mode is applied.
                 Directory.CreateDirectory(staging);
                 CopyToCore(fromBundle, staging, TestFailPoint);
                 FailIf(HistoryCopyFailPoint.BeforeCheckout);
                 CheckoutCore(staging, versionId);
                 FailIf(HistoryCopyFailPoint.BeforePublish);
                 PublishStagedCopy(staging, toBundle);
-                staging = "";
             }
             catch
             {
                 // All pre-publish writes are in staging. Never delete or clear the destination:
                 // another process may have created files there after our emptiness check (Gate
                 // is process-local). Leave the destination alone and report the error for retry.
-                TryDeleteDir(staging);
                 if (TestAfterEmptyDestinationCheck is { } plant
                     && Directory.Exists(toBundle)
                     && !Directory.EnumerateFileSystemEntries(toBundle).Any())
                     plant(toBundle);
                 throw;
+            }
+            finally
+            {
+                TryDeleteDir(stagingRoot);
             }
         }
     }
@@ -258,27 +271,41 @@ public sealed partial class ProjectHistory : IProjectHistory
     /// destination gained entries since the opening check; never deletes nonempty content.</summary>
     private void PublishStagedCopy(string staging, string toBundle)
     {
-        if (Directory.Exists(toBundle))
+        bool modeChanged = false;
+        try
         {
-            if (DestinationHasEntries(toBundle))
-                throw new ProjectHistoryException("Choose a new name for the copy.");
-            // Empty dir must be removed before Move (Windows cannot replace a directory).
-            // Re-check after the test hook: a concurrent file must not be deleted.
-            TestAfterEmptyDestinationCheck?.Invoke(toBundle);
-            if (DestinationHasEntries(toBundle))
-                throw new ProjectHistoryException("Choose a new name for the copy.");
-            try { Directory.Delete(toBundle, recursive: false); }
-            catch (IOException)
+            if (Directory.Exists(toBundle))
             {
-                // Became nonempty between the re-check and Delete — leave it alone.
-                throw new ProjectHistoryException("Choose a new name for the copy.");
+                if (DestinationHasEntries(toBundle))
+                    throw new ProjectHistoryException("Choose a new name for the copy.");
+                TestAfterEmptyDestinationCheck?.Invoke(toBundle);
+                if (DestinationHasEntries(toBundle))
+                    throw new ProjectHistoryException("Choose a new name for the copy.");
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(staging, File.GetUnixFileMode(toBundle));
+                    modeChanged = true;
+                }
+
+                // Windows cannot replace a directory. A non-recursive delete refuses
+                // if another process adds an entry after the last check.
+                try { Directory.Delete(toBundle, recursive: false); }
+                catch (IOException) { throw new ProjectHistoryException("Choose a new name for the copy."); }
             }
+
+            try { Directory.Move(staging, toBundle); }
+            catch (IOException) { throw new ProjectHistoryException("Choose a new name for the copy."); }
         }
-        try { Directory.Move(staging, toBundle); }
-        catch (IOException)
+        finally
         {
-            // Destination appeared or Move failed — leave destination alone; caller cleans staging.
-            throw new ProjectHistoryException("Choose a new name for the copy.");
+            if (modeChanged && !OperatingSystem.IsWindows() && Directory.Exists(staging))
+            {
+                // A restrictive destination mode must not prevent staging cleanup.
+                try { File.SetUnixFileMode(staging, PrivateStagingMode); }
+                catch (IOException) { /* best-effort */ }
+                catch (UnauthorizedAccessException) { /* best-effort */ }
+            }
         }
     }
 

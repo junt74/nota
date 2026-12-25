@@ -208,6 +208,33 @@ internal static class Rel014HistoryCopyRetryTests
                 "publish race: destination file that appeared before Move is kept");
             yield return (!LeftoverStaging(root), "publish race: staging cleaned after refused publish");
 
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode ownerOnly =
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                foreach (var mode in new[] { ownerOnly, ownerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupExecute })
+                {
+                    string restricted = Path.Combine(root, $"Restricted-{(int)mode}.nota");
+                    Directory.CreateDirectory(restricted);
+                    File.SetUnixFileMode(restricted, mode);
+                    bool stagingWasPrivate = false;
+                    history.TestAfterEmptyDestinationCheck = _ =>
+                    {
+                        string staging = Directory.GetDirectories(root, ProjectHistory.OpenCopyStagingPrefix + "*").Single();
+                        stagingWasPrivate = !OperatingSystem.IsWindows()
+                            && File.GetUnixFileMode(staging) == ownerOnly;
+                    };
+                    try { history.OpenVersionAsCopy(src, restricted, versionA!); }
+                    finally { history.TestAfterEmptyDestinationCheck = null; }
+
+                    yield return (stagingWasPrivate, $"Unix mode {mode}: staged content is protected before publication");
+                    yield return (File.GetUnixFileMode(restricted) == mode
+                        && File.Exists(Path.Combine(restricted, uniqueSampleRel)),
+                        $"Unix mode {mode}: published copy preserves the existing destination mode and sample");
+                    yield return (!LeftoverStaging(root), $"Unix mode {mode}: successful publish removes the staging directory");
+                }
+            }
+
             // ---- Opening B (no unique WAV dependency) still works ----
             string justB = Path.Combine(root, "JustB.nota");
             history.OpenVersionAsCopy(src, justB, versionB!);
