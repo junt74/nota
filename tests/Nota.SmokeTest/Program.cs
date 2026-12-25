@@ -16,6 +16,20 @@ void Check(bool cond, string label)
     if (!cond) failures++;
 }
 
+if (args is ["--rel-014-worker", var workerSrc, var workerDst, var workerVersion])
+{
+    try
+    {
+        new ProjectHistory("0.0.0-rel014-worker").OpenVersionAsCopy(workerSrc, workerDst, workerVersion);
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
+        return 2;
+    }
+}
+
 if (args is ["--plugin-profile-serum", var profileCatalog])
 {
     PluginProfileTests.RunSerum(profileCatalog, Check);

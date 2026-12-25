@@ -7,6 +7,7 @@
 // Failures are injected via a moved sample (issue repro) and HistoryCopyFailPoint
 // barriers (I/O-style abort mid-copy). Runnable alone: `--rel-014`.
 
+using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
@@ -588,7 +589,9 @@ internal static class Rel014HistoryCopyRetryTests
             int journalWriteCount = 0;
             history.TestBeforeWriteCopyRollbackJournal = _ =>
             {
-                if (++journalWriteCount >= 2)
+                // Call 1 = pre-publish initial journal, Call 2 = real directory identities before file moves,
+                // Call 3 = post-rollback journal update (injected failure).
+                if (++journalWriteCount >= 3)
                     throw new IOException("simulated ENOSPC updating rollback journal");
             };
             history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure");
@@ -606,7 +609,7 @@ internal static class Rel014HistoryCopyRetryTests
                 history.TestBeforeCopyManifestPublish = null;
                 history.TestBeforeCopyRollbackFile = null;
             }
-            yield return (postJournalFailed && journalWriteCount == 2 && File.Exists(journalPostFailSample),
+            yield return (postJournalFailed && journalWriteCount == 3 && File.Exists(journalPostFailSample),
                 "journal write failure after rollback: keeps pre-publish journal and blocked payload");
 
             var postJournalRecovery = new ProjectHistory("0.0.0-rel014");
@@ -615,6 +618,112 @@ internal static class Rel014HistoryCopyRetryTests
                 && File.Exists(journalPostFailSample)
                 && !LeftoverStaging(journalPostFail),
                 "journal write failure after rollback: retry recovers using pre-publish journal and succeeds");
+
+            // ---- P1-1: Real multi-process contention must not roll back an in-flight publish ----
+            string multiProcDst = Path.Combine(root, "MultiProcessLock.nota");
+            Directory.CreateDirectory(multiProcDst);
+            string multiProcSample = Path.Combine(multiProcDst, uniqueSampleRel);
+            int childExitCode = 0;
+            bool payloadIntactAfterChild = false;
+            history.TestBeforeCopyManifestPublish = destination =>
+            {
+                string smokeDll = typeof(Rel014HistoryCopyRetryTests).Assembly.Location;
+                var psi = new ProcessStartInfo("dotnet")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                psi.ArgumentList.Add(smokeDll);
+                psi.ArgumentList.Add("--rel-014-worker");
+                psi.ArgumentList.Add(src);
+                psi.ArgumentList.Add(destination);
+                psi.ArgumentList.Add(versionA!);
+                using var child = Process.Start(psi) ?? throw new IOException("Failed to start worker process.");
+                if (!child.WaitForExit(15_000))
+                {
+                    try { child.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+                    throw new IOException("Multi-process worker timed out.");
+                }
+                childExitCode = child.ExitCode;
+                payloadIntactAfterChild = File.Exists(multiProcSample)
+                    && File.Exists(Path.Combine(destination, ProjectHistory.HistoryDir, "versions.json"));
+            };
+            try { history.OpenVersionAsCopy(src, multiProcDst, versionA!); }
+            finally { history.TestBeforeCopyManifestPublish = null; }
+            yield return (childExitCode != 0 && payloadIntactAfterChild
+                && history.Read(multiProcDst).Head == versionA
+                && File.Exists(multiProcSample)
+                && !LeftoverStaging(multiProcDst),
+                "multi-process lock: a second OS process cannot roll back an in-flight publish");
+
+            // ---- P1-2: Unknown entries inside a journal directory are preserved, never deleted ----
+            string unknownJournalEntryDst = Path.Combine(root, "UnknownJournalEntry.nota");
+            Directory.CreateDirectory(unknownJournalEntryDst);
+            string unknownJournalSample = Path.GetFullPath(Path.Combine(unknownJournalEntryDst, uniqueSampleRel));
+            history.TestBeforeCopyManifestPublish = _ => throw new IOException("simulated publish failure");
+            history.TestBeforeCopyRollbackFile = path =>
+            {
+                if (string.Equals(Path.GetFullPath(path), unknownJournalSample, pathComparison))
+                    throw new IOException("simulated rollback lock");
+            };
+            try { history.OpenVersionAsCopy(src, unknownJournalEntryDst, versionA!); }
+            catch (IOException) { /* expected */ }
+            finally
+            {
+                history.TestBeforeCopyManifestPublish = null;
+                history.TestBeforeCopyRollbackFile = null;
+            }
+            string journalDirWithExtra = Directory.GetDirectories(unknownJournalEntryDst, ProjectHistory.OpenCopyStagingPrefix + "*").Single();
+            string unexpectedUserFile = Path.Combine(journalDirWithExtra, "unrelated-user-data.txt");
+            File.WriteAllText(unexpectedUserFile, "keep unrelated data");
+
+            bool unknownEntryRefused = false;
+            try { new ProjectHistory("0.0.0-rel014").OpenVersionAsCopy(src, unknownJournalEntryDst, versionA!); }
+            catch (IOException) { unknownEntryRefused = true; }
+            yield return (unknownEntryRefused
+                && !File.Exists(unknownJournalSample)
+                && File.Exists(unexpectedUserFile)
+                && File.ReadAllText(unexpectedUserFile) == "keep unrelated data",
+                "journal cleanup: unknown files inside a journal directory are preserved and reported as I/O failure");
+
+            // ---- P2-1: Fail-closed directory ownership (never delete a directory without verified identity) ----
+            string missingDirIdDst = Path.Combine(root, "FailClosedDirOwnership.nota");
+            Directory.CreateDirectory(missingDirIdDst);
+            string foreignEmptyDir = Path.Combine(missingDirIdDst, "foreign-empty-dir");
+            Directory.CreateDirectory(foreignEmptyDir);
+            string syntheticJournalDir = Path.Combine(missingDirIdDst, ProjectHistory.OpenCopyStagingPrefix + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(syntheticJournalDir);
+            File.WriteAllText(Path.Combine(syntheticJournalDir, "rollback.json"),
+                """{"format":2,"files":[],"directories":[{"relativePath":"foreign-empty-dir"}]}""");
+
+            bool failClosedDirKept = false;
+            try { new ProjectHistory("0.0.0-rel014").OpenVersionAsCopy(src, missingDirIdDst, versionA!); }
+            catch (ProjectHistoryException ex) when (ex.DestinationInUse) { failClosedDirKept = true; }
+            yield return (failClosedDirKept && Directory.Exists(foreignEmptyDir) && !LeftoverStaging(missingDirIdDst),
+                "directory rollback: fail-closed preserves an empty directory whose recorded identity is missing");
+
+            // ---- P2-2: Crash after manifest publish leaves committed copy intact and cleans journal ----
+            string postManifestCrashDst = Path.Combine(root, "PostManifestCrash.nota");
+            Directory.CreateDirectory(postManifestCrashDst);
+            history.TestAfterCopyManifestPublish = _ => throw new IOException("simulated crash after manifest publish");
+            bool postManifestAborted = false;
+            try { history.OpenVersionAsCopy(src, postManifestCrashDst, versionA!); }
+            catch (IOException) { postManifestAborted = true; }
+            finally { history.TestAfterCopyManifestPublish = null; }
+            yield return (postManifestAborted && LeftoverStaging(postManifestCrashDst)
+                && File.Exists(Path.Combine(postManifestCrashDst, ProjectService.ManifestName)),
+                "post-manifest crash: committed manifest and leftover journal coexist before recovery");
+
+            bool committedCopyProtected = false;
+            var postCrashHistory = new ProjectHistory("0.0.0-rel014");
+            try { postCrashHistory.OpenVersionAsCopy(src, postManifestCrashDst, versionA!); }
+            catch (ProjectHistoryException ex) when (ex.DestinationInUse) { committedCopyProtected = true; }
+            yield return (committedCopyProtected
+                && postCrashHistory.Read(postManifestCrashDst).Head == versionA
+                && File.Exists(Path.Combine(postManifestCrashDst, uniqueSampleRel))
+                && !LeftoverStaging(postManifestCrashDst),
+                "post-manifest crash: recovery treats the published copy as committed and only cleans the journal");
 
             // ---- Symlink destination: aligned publish & recovery; unusable links rejected before writing ----
             string symlinkTarget = Path.Combine(root, "SymlinkTarget.nota");
